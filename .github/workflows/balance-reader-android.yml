@@ -1,0 +1,61 @@
+name: Build Android APK (BalanceReader)
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - '02-balance-reader/**'
+      - '.github/workflows/balance-reader-android.yml'
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: 02-balance-reader/package-lock.json
+
+      - name: Setup Java 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Install dependencies
+        working-directory: 02-balance-reader
+        run: npm ci
+
+      - name: Build web app
+        working-directory: 02-balance-reader
+        run: npm run build
+
+      - name: Sync Capacitor Android
+        working-directory: 02-balance-reader
+        run: npx cap sync android
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x 02-balance-reader/android/gradlew
+
+      - name: Build debug APK
+        working-directory: 02-balance-reader/android
+        run: ./gradlew assembleDebug
+
+      - name: Copy APK with friendly name
+        run: cp 02-balance-reader/android/app/build/outputs/apk/debug/app-debug.apk 02-balance-reader/android/app/build/outputs/apk/debug/BalanceReader-debug.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BalanceReader-Android-APK
+          path: 02-balance-reader/android/app/build/outputs/apk/debug/BalanceReader-debug.apk
+          retention-days: 30

@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">BalanceReader</string>
+    <string name="title_activity_main">BalanceReader</string>
+    <string name="package_name">com.artvi.balancereader</string>
+    <string name="custom_url_scheme">com.artvi.balancereader</string>
+</resources>

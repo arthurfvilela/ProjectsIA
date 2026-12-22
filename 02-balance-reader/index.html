@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      try {
+        var scheme = localStorage.getItem('br-color-scheme');
+        if (scheme === 'light' || scheme === 'dark') {
+          document.querySelector('meta[name="color-scheme"]').content = scheme;
+        }
+        var readingTheme = localStorage.getItem('br-reading-theme');
+        if (readingTheme) {
+          document.documentElement.dataset.readingTheme = readingTheme;
+        }
+      } catch (e) {}
+    </script>
+    <meta name="theme-color" content="#0f141b" />
+    <meta
+      name="description"
+      content="BalanceReader — Leitor inteligente com tradução instantânea e definição por contexto via IA"
+    />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="apple-touch-icon" href="/icon-192.svg" />
+    <title>BalanceReader</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
