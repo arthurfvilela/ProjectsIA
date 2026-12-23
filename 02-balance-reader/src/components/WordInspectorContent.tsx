@@ -102,6 +102,10 @@ export function WordInspectorContent({
 
   const activeCacheKeyRef = useRef(cacheKey);
   activeCacheKeyRef.current = cacheKey;
+  const inFlightContextKeyRef = useRef<string | null>(null);
+
+  const shouldAutoLoadContext =
+    settings.autoLoadContextAi && (isSameLanguage || !settings.economyMode);
 
   const isSectionEnabled = useCallback(
     (key: string) => settings.inspectorSections.some((s) => s.key === key && s.enabled),
@@ -126,6 +130,8 @@ export function WordInspectorContent({
       currentTransSource?: string,
     ) => {
       const requestedKey = activeCacheKeyRef.current;
+      if (inFlightContextKeyRef.current === requestedKey) return;
+      inFlightContextKeyRef.current = requestedKey;
       setIsLoadingContext(true);
       setContextError(null);
       try {
@@ -176,6 +182,9 @@ export function WordInspectorContent({
           err instanceof Error ? err.message : 'Não foi possível gerar a explicação contextual.',
         );
       } finally {
+        if (inFlightContextKeyRef.current === requestedKey) {
+          inFlightContextKeyRef.current = null;
+        }
         if (activeCacheKeyRef.current === requestedKey) {
           setIsLoadingContext(false);
         }
@@ -230,7 +239,7 @@ export function WordInspectorContent({
 
         if (
           !cached.contextExplanation &&
-          (settings.autoLoadContextAi || isSameLanguage) &&
+          shouldAutoLoadContext &&
           isSectionEnabled('contextAi')
         ) {
           void runContextExplanation(
@@ -287,8 +296,8 @@ export function WordInspectorContent({
       await putLookupCache(baseEntry);
       onLookupComplete?.(baseEntry);
 
-      // Auto-load context explanation (always for same-language technical/jargon reading!)
-      if ((settings.autoLoadContextAi || isSameLanguage) && isSectionEnabled('contextAi')) {
+      // Respect Economy Mode: auto-load AI on same-language technical/jargon terms, on-demand for foreign words
+      if (shouldAutoLoadContext && isSectionEnabled('contextAi')) {
         void runContextExplanation(transRes.translation, dictRes, wikiRes, transRes.source);
       }
     }

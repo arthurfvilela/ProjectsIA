@@ -58,23 +58,33 @@ export function ImageInspectorContent({
 
   const activeKeyRef = useRef(cacheKey);
   activeKeyRef.current = cacheKey;
+  const inFlightKeyRef = useRef<string | null>(null);
+  const docRef = useRef(doc);
+  docRef.current = doc;
+  const imageRef = useRef(image);
+  imageRef.current = image;
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
 
   const resolveImagePayload = useCallback(async () => {
-    if (image.dataUrl.startsWith('data:image/')) {
-      return { dataUrl: image.dataUrl, mimeType: image.mimeType || 'image/jpeg' };
+    const curImage = imageRef.current;
+    if (curImage.dataUrl.startsWith('data:image/')) {
+      return { dataUrl: curImage.dataUrl, mimeType: curImage.mimeType || 'image/jpeg' };
     }
-    const fetched = await fetchImageUrlToDataUrl(image.dataUrl);
+    const fetched = await fetchImageUrlToDataUrl(curImage.dataUrl);
     if (!fetched) {
       throw new Error(
         'Não foi possível ler os pixels desta imagem externa por bloqueio CORS do site de origem.',
       );
     }
     return fetched;
-  }, [image.dataUrl, image.mimeType]);
+  }, []);
 
   const runInitialAnalysis = useCallback(
     async (forceRefresh = false) => {
       const requestedKey = activeKeyRef.current;
+      if (!forceRefresh && inFlightKeyRef.current === requestedKey) return;
+      inFlightKeyRef.current = requestedKey;
       setLoading(true);
       setError(null);
 
@@ -91,14 +101,19 @@ export function ImageInspectorContent({
           }
         }
 
+        const curDoc = docRef.current;
+        const curImage = imageRef.current;
+        const curSettings = settingsRef.current;
+        const curTargetLang = curDoc.targetLanguageOverride || curSettings.defaultTargetLanguage;
+
         const payload = await resolveImagePayload();
         const res = await analyzeImageInContext({
-          doc,
+          doc: curDoc,
           imageDataUrl: payload.dataUrl,
           mimeType: payload.mimeType,
-          caption: image.caption,
-          surroundingText: image.surroundingText,
-          settings,
+          caption: curImage.caption,
+          surroundingText: curImage.surroundingText,
+          settings: curSettings,
         });
 
         if (activeKeyRef.current !== requestedKey) return;
@@ -109,9 +124,9 @@ export function ImageInspectorContent({
 
         await putLookupCache({
           cacheKey: requestedKey,
-          term: image.caption || image.sourceLabel,
-          sourceLanguage: doc.sourceLanguage,
-          targetLanguage,
+          term: curImage.caption || curImage.sourceLabel,
+          sourceLanguage: curDoc.sourceLanguage,
+          targetLanguage: curTargetLang,
           translation: null,
           dictionary: null,
           wikipedia: null,
@@ -124,14 +139,18 @@ export function ImageInspectorContent({
         if (activeKeyRef.current !== requestedKey) return;
         setError(err instanceof Error ? err.message : 'Erro ao analisar a imagem.');
       } finally {
+        if (inFlightKeyRef.current === requestedKey) {
+          inFlightKeyRef.current = null;
+        }
         if (activeKeyRef.current === requestedKey) {
           setLoading(false);
         }
       }
     },
-    [doc, image.caption, image.sourceLabel, image.surroundingText, resolveImagePayload, settings, targetLanguage],
+    [resolveImagePayload],
   );
 
+  // Trigger initial analysis ONCE per cacheKey (never re-fires on scroll/progress updates)
   useEffect(() => {
     setAnalysis(null);
     setOrigin(null);
@@ -140,7 +159,8 @@ export function ImageInspectorContent({
     setQuestion('');
     setError(null);
     void runInitialAnalysis(false);
-  }, [cacheKey, runInitialAnalysis]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cacheKey]);
 
   const handleAsk = async (raw: string) => {
     const clean = raw.trim();

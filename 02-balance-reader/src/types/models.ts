@@ -135,6 +135,21 @@ export interface AiConfig {
   customEndpoint: string;
 }
 
+export interface ModelTokenStats {
+  key: string;
+  provider: AiProviderMode;
+  model: string;
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  thinkingTokens: number;
+  totalTokens: number;
+  todayDate: string;
+  todayRequests: number;
+  todayTokens: number;
+  lastUsedAt: number;
+}
+
 export interface AppSettings {
   defaultTargetLanguage: string;
   theme: ReadingTheme;
@@ -148,6 +163,8 @@ export interface AppSettings {
   mobileInspectorMode: MobileInspectorMode;
   inspectorSections: InspectorSectionConfig[];
   autoLoadContextAi: boolean;
+  economyMode: boolean;
+  autoIndexOnUpload: boolean;
   aiConfig: AiConfig;
 }
 

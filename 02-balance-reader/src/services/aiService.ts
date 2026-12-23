@@ -10,6 +10,7 @@ import {
   retrieveRelevantPassages,
 } from '../engine/contextIndex';
 import { buildLocalContextProfile } from '../engine/textProcessor';
+import { recordTokenUsage } from '../storage/db';
 import type {
   AiConfig,
   AppSettings,
@@ -199,36 +200,77 @@ export async function fetchAvailableModels(aiConfig: AiConfig): Promise<AiModelP
   return [];
 }
 
+function estimateTokens(text: string): number {
+  return Math.max(1, Math.ceil((text?.length ?? 0) / 4));
+}
+
+function isRateLimitError(status: number, errText: string): boolean {
+  return status === 429 || /RESOURCE_EXHAUSTED|rate[_ -]?limit|quota|tokens? per min/i.test(errText);
+}
+
+function formatRateLimitMessage(providerLabel: string): Error {
+  return new Error(
+    `Limite de tokens/requisições atingido em ${providerLabel}. Aguarde alguns segundos ou troque para um modelo com maior cota (ex.: Flash-Lite) em Ajustes → IA.`,
+  );
+}
+
 async function requestGeminiModel(
   model: string,
   apiKey: string,
   systemPrompt: string,
   userPrompt: string,
   maxTokens: number,
+  includeThinkingOff = /^gemini-2\.5-flash/i.test(model),
 ): Promise<{ ok: boolean; status: number; text?: string; errText?: string }> {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const generationConfig: Record<string, unknown> = {
+    temperature: 0.25,
+    maxOutputTokens: maxTokens,
+  };
+  if (includeThinkingOff) {
+    generationConfig.thinkingConfig = { thinkingBudget: 0 };
+  }
+
   const response = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       systemInstruction: { parts: [{ text: systemPrompt }] },
       contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
-      generationConfig: {
-        temperature: 0.25,
-        maxOutputTokens: maxTokens,
-      },
+      generationConfig,
     }),
   });
 
   if (!response.ok) {
     const errText = await response.text().catch(() => '');
+    // Safe retry without thinkingConfig if this specific model rejects it
+    if (includeThinkingOff && response.status === 400 && /thinking/i.test(errText)) {
+      return requestGeminiModel(model, apiKey, systemPrompt, userPrompt, maxTokens, false);
+    }
     return { ok: false, status: response.status, errText };
   }
 
   const data = (await response.json()) as {
     candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+    usageMetadata?: {
+      promptTokenCount?: number;
+      candidatesTokenCount?: number;
+      thoughtsTokenCount?: number;
+      totalTokenCount?: number;
+    };
   };
   const text = data.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('').trim();
+
+  const meta = data.usageMetadata;
+  void recordTokenUsage({
+    provider: 'gemini',
+    model,
+    inputTokens: meta?.promptTokenCount ?? estimateTokens(systemPrompt + userPrompt),
+    outputTokens: meta?.candidatesTokenCount ?? estimateTokens(text ?? ''),
+    thinkingTokens: meta?.thoughtsTokenCount ?? 0,
+    totalTokens: meta?.totalTokenCount,
+  });
+
   return { ok: true, status: response.status, text };
 }
 
@@ -256,6 +298,9 @@ async function callGenerativeText(
     }
 
     if (!result.ok) {
+      if (isRateLimitError(result.status, result.errText ?? '')) {
+        throw formatRateLimitMessage(`Gemini (${model})`);
+      }
       if (result.status === 404) {
         throw new Error(
           `O modelo "${model}" não está disponível para sua chave. Abra Ajustes → IA e escolha outro modelo na lista.`,
@@ -319,13 +364,30 @@ async function callGenerativeText(
 
     if (!response.ok) {
       const errText = await response.text().catch(() => '');
+      if (isRateLimitError(response.status, errText)) {
+        const providerName = isGroq ? 'Groq' : isOpenRouter ? 'OpenRouter' : 'Endpoint IA';
+        throw formatRateLimitMessage(`${providerName} (${model})`);
+      }
       throw new Error(`Erro na API de IA (${response.status}): ${errText.slice(0, 180)}`);
     }
 
     const data = (await response.json()) as {
       choices?: Array<{ message?: { content?: string } }>;
+      usage?: {
+        prompt_tokens?: number;
+        completion_tokens?: number;
+        total_tokens?: number;
+      };
     };
     const text = data.choices?.[0]?.message?.content?.trim();
+    void recordTokenUsage({
+      provider: aiConfig.provider,
+      model,
+      inputTokens: data.usage?.prompt_tokens ?? estimateTokens(systemPrompt + userPrompt),
+      outputTokens: data.usage?.completion_tokens ?? estimateTokens(text ?? ''),
+      totalTokens: data.usage?.total_tokens,
+    });
+
     if (!text) {
       throw new Error('O provedor de IA retornou uma resposta vazia.');
     }
@@ -340,7 +402,14 @@ async function callGenerativeText(
     const session = await api.create({ systemPrompt });
     try {
       const result = await session.prompt(userPrompt);
-      return result.trim();
+      const trimmed = result.trim();
+      void recordTokenUsage({
+        provider: 'chrome-ai',
+        model: 'gemini-nano-local',
+        inputTokens: estimateTokens(systemPrompt + userPrompt),
+        outputTokens: estimateTokens(trimmed),
+      });
+      return trimmed;
     } finally {
       session.destroy?.();
     }
@@ -349,14 +418,14 @@ async function callGenerativeText(
   throw new Error('Nenhum provedor de IA generativa configurado.');
 }
 
-function buildRepresentativeSample(doc: ReaderDocument, maxChars = 26000): string {
+function buildRepresentativeSample(doc: ReaderDocument, maxChars = 12000): string {
   const all = doc.paragraphs.map((p) => p.text).filter(Boolean);
   if (all.length === 0) return doc.title;
 
   const joined = all.join('\n\n');
   if (joined.length <= maxChars) return joined;
 
-  const slices = 6;
+  const slices = 4;
   const chunkSize = Math.floor(maxChars / slices);
   const parts: string[] = [];
 
@@ -398,27 +467,24 @@ export async function generateDocumentContextProfile(
     return buildLocalContextProfile(doc.title, doc.paragraphs, doc.sourceLanguage);
   }
 
-  const sample = buildRepresentativeSample(doc, 26000);
+  // Adaptive sample budget to avoid exhausting Groq/free-tier TPM limits
+  const sampleLimit = settings.aiConfig.provider === 'groq' ? 7000 : 12000;
+  const sample = buildRepresentativeSample(doc, sampleLimit);
   const targetLangName = getLanguageByCode(
     doc.targetLanguageOverride || settings.defaultTargetLanguage,
   ).name;
 
   const systemPrompt =
-    'Você é um especialista literário, técnico e analista de livros. Leia a amostra e responda APENAS com JSON válido (sem markdown, sem cercas ```), seguindo exatamente o esquema: {"summary":"...","genre":"...","domain":"...","detectedLanguage":"pt|en|es|fr|de|it|...","charactersOrEntities":[{"name":"...","role":"...","details":"..."}],"keyTerms":[{"term":"...","meaning":"..."}]}.';
+    'Analise o texto e responda APENAS JSON válido (sem markdown): {"summary":"...","genre":"...","domain":"...","detectedLanguage":"pt|en|es|...","charactersOrEntities":[{"name":"...","role":"...","details":"..."}],"keyTerms":[{"term":"...","meaning":"..."}]}.';
 
   const userPrompt = `Título: ${doc.title}
-Idioma das explicações (summary, genre, domain, role, details, meaning): ${targetLangName}
-Mapeie:
-- summary: resumo conciso e útil da obra/artigo (3-4 frases)
-- genre: gênero (ex.: Romance, Poesia, Artigo Técnico, Ensaio Filosófico, Manual)
-- domain: tema/área específica
-- charactersOrEntities: até 12 personagens, autores, lugares ou entidades recorrentes (com papel e detalhes-chave)
-- keyTerms: até 12 jargões técnicos, metáforas ou expressões cujo significado depende do contexto
+Idioma: ${targetLangName}
+Mapeie resumo (2-3 frases), gênero, domínio, até 8 personagens/entidades e até 8 termos-chave/jargões.
 
-Amostra do documento:
+Amostra:
 ${sample}`;
 
-  const raw = await callGenerativeText(systemPrompt, userPrompt, settings.aiConfig, 1400);
+  const raw = await callGenerativeText(systemPrompt, userPrompt, settings.aiConfig, 900);
   const cleaned = raw.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim();
   const jsonStart = cleaned.indexOf('{');
   const jsonEnd = cleaned.lastIndexOf('}');
@@ -494,46 +560,35 @@ export async function explainWordInContext(params: {
     const prevParagraph = doc.paragraphs[paragraphIndex - 1]?.text ?? '';
     const currentParagraph = doc.paragraphs[paragraphIndex]?.text ?? sentence;
     const nextParagraph = doc.paragraphs[paragraphIndex + 1]?.text ?? '';
-    const srcLangName = getLanguageByCode(sourceLanguage).name;
     const tgtLangName = getLanguageByCode(targetLanguage).name;
 
-    const entitiesSummary = doc.contextProfile?.charactersOrEntities?.length
-      ? doc.contextProfile.charactersOrEntities
-          .map((e) => `- ${e.name} (${e.role}): ${e.details}`)
-          .join('\n')
-      : '';
+    // Token-saving entity injection: full details only when matched, compact names only for capitalized terms
+    const looksProperNoun = /^\p{Lu}/u.test(term.trim());
+    const entityLine = entityMatch
+      ? `Entidade: ${entityMatch.name} (${entityMatch.role}) — ${entityMatch.details.slice(0, 180)}`
+      : looksProperNoun && doc.contextProfile?.charactersOrEntities?.length
+        ? `Entidades na obra: ${doc.contextProfile.charactersOrEntities.map((e) => e.name).join(', ')}`
+        : '';
 
-    const earlierBlock = earlierMentions.length
-      ? earlierMentions.map((m) => `- [§${m.paragraphIndex + 1}] "${m.excerpt}"`).join('\n')
-      : '';
+    const earlierBlock = earlierMentions
+      .slice(0, 2)
+      .map((m) => `§${m.paragraphIndex + 1}: "${m.excerpt.slice(0, 120)}"`)
+      .join('\n');
 
-    const systemPrompt = `Você é um tutor de leitura inteligente dentro do app BalanceReader.
-Explique com clareza, profundidade e objetividade (sem saudações, em 3 a 5 frases diretas) o que o termo selecionado significa DENTRO desta obra.
+    const systemPrompt = `Tutor de leitura conciso. Responda em ${tgtLangName} (2-4 frases diretas, sem saudações):
+- Personagem/entidade: papel e referências anteriores (sem spoilers).
+- Jargão/técnico: explicação didática (nunca diga "mesmo idioma").
+- Expressão/poesia/idioma: sentido real neste contexto + equivalente natural.`;
 
-Adapte automaticamente sua resposta ao caso:
-1. Se for PERSONAGEM, PESSOA, AUTOR OU LUGAR: explique quem/o que é, seu papel na obra e retome as referências anteriores listadas abaixo (SEM dar spoilers de trechos futuros).
-2. Se for JARGÃO OU TERMO TÉCNICO (especialmente quando o texto já está no idioma do leitor): dê uma explicação didática e acessível do conceito, como ele funciona aqui e um exemplo simples se ajudar. NUNCA diga "mesmo idioma".
-3. Se for POESIA, METÁFORA, EXPRESSÃO IDIOMÁTICA OU PALAVRA ESTRANGEIRA: explique o sentido real/figurado neste verso ou frase, apontando quando difere do sentido literal e oferecendo equivalentes naturais.`;
+    const userPrompt = `Obra: "${doc.title}"${doc.contextProfile?.domain ? ` (${doc.contextProfile.domain})` : ''}
+${doc.contextProfile?.summary ? `Resumo: ${doc.contextProfile.summary.slice(0, 240)}` : ''}
+${entityLine}
+${earlierBlock ? `Antes:\n${earlierBlock}` : ''}
+Termo: "${term}"${literalTranslation ? ` (literal: "${literalTranslation}")` : ''}
+Frase: "${sentence.slice(0, 280)}"
+Contexto: ${prevParagraph ? `${prevParagraph.slice(-180)} ` : ''}${currentParagraph.slice(0, 480)}${nextParagraph ? ` ${nextParagraph.slice(0, 180)}` : ''}`;
 
-    const userPrompt = `Idioma da resposta: ${tgtLangName}
-Idioma original: ${srcLangName}
-Obra: "${doc.title}"
-${doc.contextProfile?.genre ? `Gênero: ${doc.contextProfile.genre}` : ''}
-${doc.contextProfile?.domain ? `Domínio/tema: ${doc.contextProfile.domain}` : ''}
-${doc.contextProfile?.summary ? `Resumo geral: ${doc.contextProfile.summary}` : ''}
-${entitiesSummary ? `\nPersonagens / Entidades mapeadas:\n${entitiesSummary}` : ''}
-${earlierBlock ? `\nMenções anteriores antes deste ponto (evite spoilers futuros):\n${earlierBlock}` : ''}
-
-Termo selecionado: "${term}"
-${literalTranslation ? `Tradução isolada: "${literalTranslation}"` : ''}
-${dictionary?.definitions?.[0]?.definition ? `Definição de dicionário: "${dictionary.definitions[0].definition}"` : ''}
-Frase exata: "${sentence}"
-
-Trecho ao redor:
-${prevParagraph ? `[Antes] ${prevParagraph.slice(-360)}\n` : ''}[Atual] ${currentParagraph}
-${nextParagraph ? `[Depois] ${nextParagraph.slice(0, 360)}` : ''}`;
-
-    const explanation = await callGenerativeText(systemPrompt, userPrompt, settings.aiConfig, 650);
+    const explanation = await callGenerativeText(systemPrompt, userPrompt, settings.aiConfig, 360);
     return {
       explanation,
       origin: 'ai',
@@ -643,41 +698,34 @@ export async function askDocumentChat(params: {
 
   const currentPara = doc.paragraphs[currentParagraphIndex]?.text ?? '';
   const passageBlock = relevant
-    .map((r) => `[§${r.paragraphIndex + 1}] ${r.excerpt}`)
+    .slice(0, 4)
+    .map((r) => `[§${r.paragraphIndex + 1}] ${r.excerpt.slice(0, 220)}`)
     .join('\n\n');
 
   const entitiesBlock = doc.contextProfile?.charactersOrEntities?.length
     ? doc.contextProfile.charactersOrEntities
-        .map((e) => `- ${e.name} (${e.role}): ${e.details}`)
-        .join('\n')
+        .slice(0, 8)
+        .map((e) => `${e.name} (${e.role})`)
+        .join(', ')
     : '';
 
   const recentHistory = history
-    .slice(-6)
-    .map((m) => `${m.role === 'user' ? 'Leitor' : 'Assistente'}: ${m.content}`)
+    .slice(-4)
+    .map((m) => `${m.role === 'user' ? 'Leitor' : 'IA'}: ${m.content.slice(0, 260)}`)
     .join('\n');
 
-  const systemPrompt = `Você é o assistente de pesquisa e leitura integrado ao BalanceReader.
-Responda em ${targetLangName}, de forma clara, direta e bem estruturada.
-Baseie-se prioritariamente no documento lido pelo usuário (citando parágrafos como §N quando útil). Se o usuário perguntar sobre um conceito, contexto histórico ou referência externa citada no livro, você também pode esclarecer para que ele não precise sair do aplicativo.
-Respeite o ponto atual de leitura (§${currentParagraphIndex + 1}) para evitar spoilers desnecessários, salvo se o usuário pedir expressamente.`;
+  const systemPrompt = `Assistente de leitura do BalanceReader. Responda em ${targetLangName}, claro e direto, priorizando o texto (cite §N quando útil) e evitando spoilers além de §${currentParagraphIndex + 1}.`;
 
-  const userPrompt = `Obra: "${doc.title}"
-${doc.contextProfile?.genre ? `Gênero: ${doc.contextProfile.genre}` : ''}
-${doc.contextProfile?.domain ? `Tema: ${doc.contextProfile.domain}` : ''}
-${doc.contextProfile?.summary ? `Resumo: ${doc.contextProfile.summary}` : ''}
-${entitiesBlock ? `\nPersonagens / Entidades:\n${entitiesBlock}` : ''}
-
-Posição atual do leitor (§${currentParagraphIndex + 1}):
-"${currentPara.slice(0, 500)}"
-
-Trechos mais relevantes encontrados no texto:
+  const userPrompt = `Obra: "${doc.title}"${doc.contextProfile?.domain ? ` (${doc.contextProfile.domain})` : ''}
+${doc.contextProfile?.summary ? `Resumo: ${doc.contextProfile.summary.slice(0, 260)}` : ''}
+${entitiesBlock ? `Entidades: ${entitiesBlock}` : ''}
+Posição (§${currentParagraphIndex + 1}): "${currentPara.slice(0, 300)}"
+Trechos:
 ${passageBlock}
-${recentHistory ? `\nConversa recente:\n${recentHistory}` : ''}
+${recentHistory ? `\nHistórico:\n${recentHistory}` : ''}
+Pergunta: ${question}`;
 
-Pergunta do leitor: ${question}`;
-
-  const answer = await callGenerativeText(systemPrompt, userPrompt, settings.aiConfig, 900);
+  const answer = await callGenerativeText(systemPrompt, userPrompt, settings.aiConfig, 650);
   return { answer, citations, origin: 'ai' };
 }
 
@@ -738,10 +786,17 @@ ${
   if (aiConfig.provider === 'gemini') {
     const apiKey = aiConfig.apiKey.trim();
     const primaryModel = resolveEffectiveModel('gemini', aiConfig.model);
-    const sendGemini = async (model: string) => {
+    const sendGemini = async (model: string, includeThinkingOff = /^gemini-2\.5-flash/i.test(model)) => {
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
         model,
       )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      const generationConfig: Record<string, unknown> = {
+        temperature: 0.25,
+        maxOutputTokens: 700,
+      };
+      if (includeThinkingOff) {
+        generationConfig.thinkingConfig = { thinkingBudget: 0 };
+      }
       const res = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -755,17 +810,35 @@ ${
               ],
             },
           ],
-          generationConfig: { temperature: 0.25, maxOutputTokens: 900 },
+          generationConfig,
         }),
       });
       if (!res.ok) {
         const errText = await res.text().catch(() => '');
+        if (includeThinkingOff && res.status === 400 && /thinking/i.test(errText)) {
+          return sendGemini(model, false);
+        }
         return { ok: false, status: res.status, errText };
       }
       const data = (await res.json()) as {
         candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+        usageMetadata?: {
+          promptTokenCount?: number;
+          candidatesTokenCount?: number;
+          thoughtsTokenCount?: number;
+          totalTokenCount?: number;
+        };
       };
       const text = data.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('').trim();
+      const meta = data.usageMetadata;
+      void recordTokenUsage({
+        provider: 'gemini',
+        model,
+        inputTokens: meta?.promptTokenCount ?? estimateTokens(promptText) + 258,
+        outputTokens: meta?.candidatesTokenCount ?? estimateTokens(text ?? ''),
+        thinkingTokens: meta?.thoughtsTokenCount ?? 0,
+        totalTokens: meta?.totalTokenCount,
+      });
       return { ok: true, status: res.status, text };
     };
 
@@ -776,6 +849,9 @@ ${
       usedModel = 'gemini-2.0-flash';
     }
     if (!res.ok || !res.text) {
+      if (isRateLimitError(res.status, res.errText ?? '')) {
+        throw formatRateLimitMessage(`Gemini (${usedModel})`);
+      }
       throw new Error(`Erro ao analisar imagem no Gemini (${res.status}): ${(res.errText ?? '').slice(0, 160)}`);
     }
     return { answer: res.text, origin: 'ai', providerLabel: `Gemini (${usedModel})` };
@@ -832,8 +908,21 @@ ${
       }
       const data = (await response.json()) as {
         choices?: Array<{ message?: { content?: string } }>;
+        usage?: {
+          prompt_tokens?: number;
+          completion_tokens?: number;
+          total_tokens?: number;
+        };
       };
-      return { ok: true, status: response.status, text: data.choices?.[0]?.message?.content?.trim() };
+      const text = data.choices?.[0]?.message?.content?.trim();
+      void recordTokenUsage({
+        provider: aiConfig.provider,
+        model,
+        inputTokens: data.usage?.prompt_tokens ?? estimateTokens(promptText) + 300,
+        outputTokens: data.usage?.completion_tokens ?? estimateTokens(text ?? ''),
+        totalTokens: data.usage?.total_tokens,
+      });
+      return { ok: true, status: response.status, text };
     };
 
     let res = await sendOpenAiVision(visionModel);
@@ -843,6 +932,9 @@ ${
       usedModel = 'google/gemma-3-27b-it:free';
     }
     if (!res.ok || !res.text) {
+      if (isRateLimitError(res.status, res.errText ?? '')) {
+        throw formatRateLimitMessage(`${isGroq ? 'Groq' : isOpenRouter ? 'OpenRouter' : 'Endpoint IA'} (${usedModel})`);
+      }
       throw new Error(
         `Erro ao analisar imagem (${res.status}): ${(res.errText ?? '').slice(0, 160)}. Se este modelo não aceitar imagens, escolha Gemini ou Llama 4 Scout em Ajustes.`,
       );

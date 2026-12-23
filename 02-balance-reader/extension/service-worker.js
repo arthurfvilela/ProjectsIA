@@ -27,7 +27,9 @@ async function flashBadge(text = '✓') {
 
 async function setupBehaviorAndMenus() {
   try {
-    await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
+    // Per-tab mode: only open and stay enabled on tabs where the user explicitly activates BalanceReader
+    await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: false });
+    await chrome.sidePanel.setOptions({ enabled: false });
   } catch {
     // Ignore on older browsers
   }
@@ -58,8 +60,21 @@ chrome.runtime.onInstalled.addListener(() => {
   void setupBehaviorAndMenus();
 });
 
-// Ensure click behavior stays active after service worker restarts
-void chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
+// Keep per-tab behavior active after service worker restarts
+void chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: false }).catch(() => {});
+void chrome.sidePanel.setOptions({ enabled: false }).catch(() => {});
+
+// Open side panel bound specifically to the clicked tab (no await before open to preserve user gesture)
+chrome.action.onClicked.addListener((tab) => {
+  if (!tab?.id) return;
+  const tabId = tab.id;
+  void chrome.sidePanel.setOptions({
+    tabId,
+    path: `sidepanel.html?tabId=${tabId}`,
+    enabled: true,
+  });
+  void chrome.sidePanel.open({ tabId });
+});
 
 chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm.name === CLEAR_BADGE_ALARM) {
@@ -67,57 +82,77 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
   }
 });
 
-chrome.contextMenus.onClicked.addListener(async (info, tab) => {
-  if (!tab?.windowId) return;
+chrome.contextMenus.onClicked.addListener((info, tab) => {
+  if (!tab?.id) return;
+  const tabId = tab.id;
 
   if (info.menuItemId === MENU_OPEN_PDF) {
     const candidate = info.linkUrl || info.pageUrl || tab.url || '';
     const targetUrl = isPdfLikeUrl(candidate)
       ? chrome.runtime.getURL(`reader.html?pdf=${encodeURIComponent(candidate)}`)
       : chrome.runtime.getURL('reader.html');
-    await chrome.tabs.create({ url: targetUrl });
-    await flashBadge('PDF');
+    void (async () => {
+      await chrome.tabs.create({ url: targetUrl });
+      await flashBadge('PDF');
+    })();
     return;
   }
 
   if (info.menuItemId === MENU_EXPLAIN && info.selectionText) {
-    await chrome.storage.session.set({
-      pendingAction: {
-        kind: 'selection',
-        term: info.selectionText.trim().slice(0, 120),
-        sentence: info.selectionText.trim(),
-        pageTitle: tab.title || 'Página Web',
-        pageUrl: info.pageUrl || tab.url || '',
-        timestamp: Date.now(),
-      },
+    // Open side panel synchronously in user-gesture turn (before any await)
+    void chrome.sidePanel.setOptions({
+      tabId,
+      path: `sidepanel.html?tabId=${tabId}`,
+      enabled: true,
     });
-    await chrome.sidePanel.open({ windowId: tab.windowId });
-    try {
-      await chrome.runtime.sendMessage({ type: 'PENDING_ACTION_UPDATED' });
-    } catch {
-      // Side panel may still be mounting and will read chrome.storage.session directly
-    }
-    await flashBadge('✓');
+    void chrome.sidePanel.open({ tabId });
+
+    void (async () => {
+      await chrome.storage.session.set({
+        [`pendingAction_${tabId}`]: {
+          kind: 'selection',
+          term: info.selectionText.trim().slice(0, 120),
+          sentence: info.selectionText.trim(),
+          pageTitle: tab.title || 'Página Web',
+          pageUrl: info.pageUrl || tab.url || '',
+          timestamp: Date.now(),
+        },
+      });
+      try {
+        await chrome.runtime.sendMessage({ type: 'PENDING_ACTION_UPDATED', tabId });
+      } catch {
+        // Side panel may still be mounting and will read chrome.storage.session directly
+      }
+      await flashBadge('✓');
+    })();
     return;
   }
 
   if (info.menuItemId === MENU_IMAGE && info.srcUrl) {
-    await chrome.storage.session.set({
-      pendingAction: {
-        kind: 'image',
-        imageUrl: info.srcUrl,
-        pageTitle: tab.title || 'Página Web',
-        pageUrl: info.pageUrl || tab.url || '',
-        timestamp: Date.now(),
-      },
+    void chrome.sidePanel.setOptions({
+      tabId,
+      path: `sidepanel.html?tabId=${tabId}`,
+      enabled: true,
     });
-    await chrome.sidePanel.open({ windowId: tab.windowId });
-    try {
-      await chrome.runtime.sendMessage({ type: 'PENDING_ACTION_UPDATED' });
-    } catch {
-      // Side panel may still be mounting
-    }
-    await flashBadge('IA');
+    void chrome.sidePanel.open({ tabId });
+
+    void (async () => {
+      await chrome.storage.session.set({
+        [`pendingAction_${tabId}`]: {
+          kind: 'image',
+          imageUrl: info.srcUrl,
+          pageTitle: tab.title || 'Página Web',
+          pageUrl: info.pageUrl || tab.url || '',
+          timestamp: Date.now(),
+        },
+      });
+      try {
+        await chrome.runtime.sendMessage({ type: 'PENDING_ACTION_UPDATED', tabId });
+      } catch {
+        // Side panel may still be mounting
+      }
+      await flashBadge('IA');
+    })();
   }
 });
 
@@ -165,6 +200,21 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         sendResponse({ ok: true });
       } catch (err) {
         sendResponse({ ok: false, error: err instanceof Error ? err.message : 'Erro ao abrir app.' });
+      }
+    })();
+    return true;
+  }
+
+  if (message.type === 'DISABLE_SIDE_PANEL_FOR_TAB') {
+    (async () => {
+      try {
+        const tabId = Number(message.tabId);
+        if (Number.isInteger(tabId) && tabId > 0) {
+          await chrome.sidePanel.setOptions({ tabId, enabled: false });
+        }
+        sendResponse({ ok: true });
+      } catch (err) {
+        sendResponse({ ok: false, error: err instanceof Error ? err.message : 'Erro ao desativar aba.' });
       }
     })();
     return true;

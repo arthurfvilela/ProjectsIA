@@ -1,9 +1,11 @@
-# BalanceReader v2.3.0
+# BalanceReader v2.4.0
 
 Leitor inteligente disponível em **3 formatos a partir do mesmo código**: **Site Web (PWA)**, **App Android (Capacitor)** e **Extensão Chrome/Edge (Manifest V3 + Side Panel)**.
 
-### Principais recursos (v2.3.0)
-- **Extensão Chrome / Edge (`npm run build:extension`):** painel lateral oficial (`sidePanel`) que funciona em qualquer artigo ou site sem baixar arquivo — basta selecionar uma palavra ou clicar com o botão direito numa imagem (ou usar o botão de captura de tela). Em **PDFs abertos no navegador**, um clique abre o arquivo direto no BalanceReader embutido (Texto Fluido + PDF Original + Recorte de Figura + Chat IA).
+### Principais recursos (v2.4.0)
+- **Otimização Profunda de Tokens (~75%–85% de economia):** desativa *thinking tokens* em modelos Gemini 2.5 Flash/Flash-Lite (com fallback automático seguro), reduz a leitura inicial por provedor (`7k` na Groq / `12k` no Gemini), enxuga o prompt por palavra e blinda `WordInspectorContent` / `ImageInspectorContent` contra requisições duplicadas ou re-disparos no scroll.
+- **Histórico de Consumo de Tokens por Modelo:** painel ao vivo em **Ajustes → IA** mostrando consumo **hoje**, **total acumulado**, **por modelo** (entrada, saída e raciocínio), botão **Zerar contador**, **Modo econômico** e opção de leitura automática no upload.
+- **Extensão Chrome / Edge (`npm run build:extension`):** painel lateral oficial (`sidePanel`) que funciona em qualquer artigo ou site sem baixar arquivo — basta selecionar uma palavra ou clicar com o botão direito numa imagem (ou usar o botão de captura de tela). Em **PDFs abertos no navegador**, um clique abre o arquivo direto no BalanceReader embutido (sem reimportar PDFs já salvos).
 - **Imagens no Modo Leitura + Análise Multimodal com IA:** preserva imagens em **EPUB**, **Markdown** e imagens embutidas de **PDF** (IndexedDB v3, custo R$ 0). Clique em qualquer imagem — ou use **Recortar figura (IA)** no **Modo PDF Original** para selecionar qualquer gráfico, tabela ou equação — e faça perguntas diretamente sobre ela com **Gemini**, **Groq (Llama 4 Scout)** ou **OpenRouter**.
 - **Botão “Aprofundar no Chat com IA” reposicionado:** agora aparece logo abaixo de **Explicação no Contexto** (entre ela e **Definição**).
 - **Seletor Intuitivo de Modelos IA:** catálogo pronto com badges (`Recomendado`, `Maior cota grátis`, `Estável`, `Ultrarrápido`) para **Gemini**, **Groq**, **OpenRouter** e **Ollama**, botão **Atualizar** para puxar os modelos liberados na sua conta, proteção contra modelo vazio/trocado entre provedores e auto-fallback se um modelo estiver indisponível.

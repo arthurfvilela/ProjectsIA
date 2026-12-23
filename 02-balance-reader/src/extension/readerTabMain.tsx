@@ -21,7 +21,7 @@ function fileNameFromUrl(url: string): string {
 }
 
 function ExtensionReaderShell() {
-  const { isLoading, activeTab, importFile, openDocument } = useApp();
+  const { isLoading, activeTab, documents, importFile, openDocument } = useApp();
   const [importingPdf, setImportingPdf] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
   const startedRef = useRef(false);
@@ -33,6 +33,15 @@ function ExtensionReaderShell() {
     if (!pdfUrl) return;
 
     startedRef.current = true;
+
+    // Avoid re-importing / re-indexing PDFs already saved in the library (saves tokens!)
+    const existing = documents.find((d) => d.fileName === pdfUrl);
+    if (existing) {
+      openDocument(existing.id);
+      window.history.replaceState({}, '', window.location.pathname);
+      return;
+    }
+
     setImportingPdf(true);
     setImportError(null);
 
@@ -46,7 +55,7 @@ function ExtensionReaderShell() {
         const file = new File([blob], fileNameFromUrl(pdfUrl), {
           type: 'application/pdf',
         });
-        const created = await importFile(file);
+        const created = await importFile(file, pdfUrl);
         openDocument(created.id);
         // Clean query param so reloads don't re-import repeatedly
         window.history.replaceState({}, '', window.location.pathname);
@@ -63,7 +72,7 @@ function ExtensionReaderShell() {
         setImportingPdf(false);
       }
     })();
-  }, [isLoading, importFile, openDocument]);
+  }, [isLoading, documents, importFile, openDocument]);
 
   if (isLoading || importingPdf) {
     return (

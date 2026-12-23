@@ -1,5 +1,6 @@
-import { useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Activity,
   ArrowDown,
   ArrowUp,
   CheckCircle2,
@@ -29,7 +30,14 @@ import {
   SUPPORTED_LANGUAGES,
 } from '../data/languages';
 import { fetchAvailableModels, testAiConnection } from '../services/aiService';
-import type { AiProviderMode, BackupPayload, FontFamily, ReadingTheme } from '../types/models';
+import { clearTokenUsage, getAllTokenUsage } from '../storage/db';
+import type {
+  AiProviderMode,
+  BackupPayload,
+  FontFamily,
+  ModelTokenStats,
+  ReadingTheme,
+} from '../types/models';
 
 const THEME_OPTIONS: Array<{ id: ReadingTheme; label: string; sampleBg: string }> = [
   { id: 'system', label: 'Sistema', sampleBg: 'linear-gradient(135deg, #f8f7f4 50%, #0f141b 50%)' },
@@ -123,6 +131,25 @@ export function SettingsView() {
   const [fetchedModels, setFetchedModels] = useState<Partial<Record<AiProviderMode, AiModelPreset[]>>>({});
   const [loadingModels, setLoadingModels] = useState(false);
   const [customModelMode, setCustomModelMode] = useState(false);
+  const [tokenUsage, setTokenUsage] = useState<ModelTokenStats[]>([]);
+
+  const refreshTokenUsage = useCallback(async () => {
+    try {
+      const list = await getAllTokenUsage();
+      setTokenUsage(list);
+    } catch {
+      // Ignore read failure
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshTokenUsage();
+    const handler = () => {
+      void refreshTokenUsage();
+    };
+    window.addEventListener('br-token-usage-updated', handler);
+    return () => window.removeEventListener('br-token-usage-updated', handler);
+  }, [refreshTokenUsage]);
 
   const moveInspectorItem = (index: number, direction: -1 | 1) => {
     const targetIdx = index + direction;
@@ -484,6 +511,154 @@ export function SettingsView() {
               </div>
             </div>
           )}
+
+          {/* Token Usage History Panel */}
+          {(() => {
+            const d = new Date();
+            const todayKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+            const currentModelId = resolveEffectiveModel(
+              settings.aiConfig.provider,
+              settings.aiConfig.model,
+            );
+            const currentKey = `${settings.aiConfig.provider}::${currentModelId}`;
+
+            const totalTokensAll = tokenUsage.reduce((acc, s) => acc + s.totalTokens, 0);
+            const totalReqAll = tokenUsage.reduce((acc, s) => acc + s.requests, 0);
+            const todayTokensAll = tokenUsage.reduce(
+              (acc, s) => acc + (s.todayDate === todayKey ? s.todayTokens : 0),
+              0,
+            );
+            const todayReqAll = tokenUsage.reduce(
+              (acc, s) => acc + (s.todayDate === todayKey ? s.todayRequests : 0),
+              0,
+            );
+            const currentModelStats = tokenUsage.find((s) => s.key === currentKey);
+
+            return (
+              <div className="token-usage-panel">
+                <div className="token-usage-head">
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontWeight: 700, fontSize: '0.84rem' }}>
+                    <Activity size={14} style={{ color: 'var(--accent)' }} />
+                    Histórico de Consumo de Tokens
+                  </span>
+                  {tokenUsage.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={async () => {
+                        if (window.confirm('Zerar todo o histórico local de tokens consumidos?')) {
+                          await clearTokenUsage();
+                        }
+                      }}
+                    >
+                      Zerar contador
+                    </button>
+                  )}
+                </div>
+
+                <div className="token-summary-grid">
+                  <div className="token-stat-pill">
+                    <span className="token-stat-label">Hoje</span>
+                    <strong className="token-stat-value">
+                      {todayTokensAll.toLocaleString('pt-BR')} tokens
+                    </strong>
+                    <span className="field-hint">{todayReqAll} chamada(s)</span>
+                  </div>
+                  <div className="token-stat-pill">
+                    <span className="token-stat-label">Total acumulado</span>
+                    <strong className="token-stat-value">
+                      {totalTokensAll.toLocaleString('pt-BR')} tokens
+                    </strong>
+                    <span className="field-hint">{totalReqAll} chamada(s)</span>
+                  </div>
+                  <div className="token-stat-pill">
+                    <span className="token-stat-label">Modelo selecionado</span>
+                    <strong className="token-stat-value">
+                      {(currentModelStats?.totalTokens ?? 0).toLocaleString('pt-BR')} tokens
+                    </strong>
+                    <span className="field-hint">
+                      {currentModelId || 'Sem token'}
+                    </span>
+                  </div>
+                </div>
+
+                {tokenUsage.length === 0 ? (
+                  <span className="field-hint">
+                    Nenhum token registrado ainda neste aparelho. Assim que você usar a IA, o consumo por modelo aparecerá aqui.
+                  </span>
+                ) : (
+                  <div className="token-model-list">
+                    {tokenUsage.map((stat) => {
+                      const isSelected = stat.key === currentKey;
+                      const todayTok = stat.todayDate === todayKey ? stat.todayTokens : 0;
+                      const todayReq = stat.todayDate === todayKey ? stat.todayRequests : 0;
+                      return (
+                        <div
+                          key={stat.key}
+                          className={`token-model-row ${isSelected ? 'is-selected' : ''}`}
+                        >
+                          <div style={{ minWidth: 0 }}>
+                            <div className="token-model-name">
+                              <span>{stat.model}</span>
+                              <span className="format-badge" style={{ fontSize: '0.64rem' }}>
+                                {stat.provider}
+                              </span>
+                              {isSelected && (
+                                <span className="provider-badge">Atual</span>
+                              )}
+                            </div>
+                            <div className="field-hint" style={{ fontSize: '0.73rem' }}>
+                              Entrada: {stat.inputTokens.toLocaleString('pt-BR')} · Saída:{' '}
+                              {stat.outputTokens.toLocaleString('pt-BR')}
+                              {stat.thinkingTokens > 0
+                                ? ` · Raciocínio: ${stat.thinkingTokens.toLocaleString('pt-BR')}`
+                                : ''}
+                            </div>
+                          </div>
+                          <div style={{ textAlign: 'right', flexShrink: 0 }}>
+                            <strong style={{ fontSize: '0.88rem', color: 'var(--text-primary)' }}>
+                              {stat.totalTokens.toLocaleString('pt-BR')}
+                            </strong>
+                            <div className="field-hint" style={{ fontSize: '0.72rem' }}>
+                              hoje: {todayTok.toLocaleString('pt-BR')} ({todayReq})
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
+          <label className="toggle-line" style={{ cursor: 'pointer' }}>
+            <div>
+              <div className="field-label">Modo econômico (recomendado)</div>
+              <div className="field-hint">
+                Em idiomas estrangeiros, mostra primeiro a tradução gratuita e só gasta tokens de IA quando você clicar em “Explicar no contexto”. Em textos técnicos no mesmo idioma, explica automaticamente.
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={settings.economyMode}
+              onChange={(e) => void updateSettings({ economyMode: e.target.checked })}
+            />
+          </label>
+
+          <label className="toggle-line" style={{ cursor: 'pointer' }}>
+            <div>
+              <div className="field-label">Ler e mapear arquivo automaticamente ao enviar</div>
+              <div className="field-hint">
+                Desative para economizar cota ao subir muitos livros e analisar com IA apenas quando abrir “Contexto”.
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={settings.autoIndexOnUpload}
+              onChange={(e) => void updateSettings({ autoIndexOnUpload: e.target.checked })}
+            />
+          </label>
 
           <label className="toggle-line" style={{ cursor: 'pointer' }}>
             <div>

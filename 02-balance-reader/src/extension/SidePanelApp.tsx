@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Camera,
   ExternalLink,
   FileText,
   Loader2,
+  PowerOff,
   RefreshCw,
   Settings,
   Sparkles,
@@ -19,14 +20,27 @@ import { SettingsView } from '../views/SettingsView';
 import {
   captureVisibleTab,
   consumePendingAction,
+  disablePanelForTab,
   extractActivePageContent,
   getChromeApi,
+  getTabById,
   isPdfUrl,
   openFullAppTab,
   openPdfInReaderTab,
   queryActiveTab,
   type ActiveTabInfo,
 } from './chromeApi';
+
+function readBoundTabIdFromUrl(): number | null {
+  try {
+    const raw = new URLSearchParams(window.location.search).get('tabId');
+    if (!raw) return null;
+    const parsed = Number(raw);
+    return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
 
 type PanelTab = 'inspector' | 'chat' | 'settings';
 
@@ -63,6 +77,10 @@ function SidePanelInner() {
   const [selectedImage, setSelectedImage] = useState<ImageSelection | null>(null);
   const [chatInitialPrompt, setChatInitialPrompt] = useState<string | null>(null);
 
+  const pageDocRef = useRef<ReaderDocument>(pageDoc);
+  pageDocRef.current = pageDoc;
+  const boundTabIdRef = useRef<number | null>(readBoundTabIdFromUrl());
+
   const pageIsPdf = isPdfUrl(activeTab?.url);
   const isRestrictedUrl =
     Boolean(activeTab?.url) &&
@@ -70,7 +88,13 @@ function SidePanelInner() {
 
   const syncCurrentTab = useCallback(async () => {
     setStatusError(null);
-    const tab = await queryActiveTab();
+    let tab: ActiveTabInfo | null = null;
+    if (boundTabIdRef.current) {
+      tab = await getTabById(boundTabIdRef.current);
+    } else {
+      tab = await queryActiveTab();
+      if (tab?.id) boundTabIdRef.current = tab.id;
+    }
     setActiveTab(tab);
 
     if (!tab?.id || isPdfUrl(tab.url) || /^(chrome|edge|about|chrome-extension):/i.test(tab.url ?? '')) {
@@ -116,13 +140,14 @@ function SidePanelInner() {
   }, []);
 
   const applyPendingAction = useCallback(async () => {
-    const pending = await consumePendingAction();
+    const pending = await consumePendingAction(boundTabIdRef.current);
     if (!pending) return;
 
+    const currentDoc = pageDocRef.current;
     if (pending.kind === 'selection' && pending.term) {
       setSelectedImage(null);
       setSelection({
-        documentId: pageDoc.id,
+        documentId: currentDoc.id,
         paragraphIndex: 0,
         startWordIndex: 0,
         endWordIndex: 0,
@@ -138,33 +163,46 @@ function SidePanelInner() {
       setSelection(null);
       setSelectedImage({
         id: `ext-img-${pending.timestamp}`,
-        documentId: pageDoc.id,
+        documentId: currentDoc.id,
         paragraphIndex: 0,
         dataUrl: pending.imageUrl,
         mimeType: 'image/jpeg',
         caption: pending.pageTitle,
-        surroundingText: pageDoc.paragraphs.slice(0, 3).map((p) => p.text).join(' ').slice(0, 600),
+        surroundingText: currentDoc.paragraphs.slice(0, 3).map((p) => p.text).join(' ').slice(0, 600),
         sourceLabel: 'Imagem da página',
       });
       setPanelTab('inspector');
     }
-  }, [pageDoc]);
+  }, []);
 
   useEffect(() => {
-    void syncCurrentTab().then(() => applyPendingAction());
+    void (async () => {
+      await syncCurrentTab();
+      await applyPendingAction();
+    })();
+
     const chromeApi = getChromeApi();
 
-    const handleRuntimeMsg = (msg: { type?: string; payload?: unknown }) => {
+    const handleRuntimeMsg = (
+      msg: { type?: string; tabId?: number; payload?: unknown },
+      sender?: { tab?: { id?: number } },
+    ) => {
       if (msg?.type === 'PENDING_ACTION_UPDATED') {
-        void applyPendingAction();
+        if (!msg.tabId || !boundTabIdRef.current || msg.tabId === boundTabIdRef.current) {
+          void applyPendingAction();
+        }
         return;
       }
       if (msg?.type === 'PAGE_SELECTION' && msg.payload) {
+        // Strictly ignore selections coming from any tab other than the bound tab
+        if (boundTabIdRef.current && sender?.tab?.id && sender.tab.id !== boundTabIdRef.current) {
+          return;
+        }
         const p = msg.payload as { term?: string; sentence?: string; pageTitle?: string; pageUrl?: string };
         if (p.term) {
           setSelectedImage(null);
           setSelection({
-            documentId: pageDoc.id,
+            documentId: pageDocRef.current.id,
             paragraphIndex: 0,
             startWordIndex: 0,
             endWordIndex: 0,
@@ -180,25 +218,21 @@ function SidePanelInner() {
       }
     };
 
-    const handleTabActivated = () => {
-      void syncCurrentTab();
-    };
-    const handleTabUpdated = (_id: number, info: { status?: string }) => {
-      if (info.status === 'complete') {
+    const handleTabUpdated = (tabId: number, info: { status?: string }) => {
+      if (info.status === 'complete' && boundTabIdRef.current && tabId === boundTabIdRef.current) {
         void syncCurrentTab();
       }
     };
 
+    // NOTE: No tabs.onActivated listener — side panel stays strictly bound to its own tab!
     chromeApi?.runtime?.onMessage?.addListener(handleRuntimeMsg);
-    chromeApi?.tabs?.onActivated?.addListener(handleTabActivated);
     chromeApi?.tabs?.onUpdated?.addListener(handleTabUpdated);
 
     return () => {
       chromeApi?.runtime?.onMessage?.removeListener(handleRuntimeMsg);
-      chromeApi?.tabs?.onActivated?.removeListener(handleTabActivated);
       chromeApi?.tabs?.onUpdated?.removeListener(handleTabUpdated);
     };
-  }, [syncCurrentTab, applyPendingAction, pageDoc.id]);
+  }, [syncCurrentTab, applyPendingAction]);
 
   const handleCaptureScreenForAi = async () => {
     setCapturing(true);
@@ -236,14 +270,27 @@ function SidePanelInner() {
           <img src="./icons/icon-32.png" alt="" className="ext-logo" aria-hidden="true" />
           <strong style={{ fontSize: '0.96rem' }}>BalanceReader</strong>
         </div>
-        <button
-          type="button"
-          className="btn btn-sm"
-          title="Abrir Biblioteca e Leitor completos"
-          onClick={() => void openFullAppTab()}
-        >
-          App <ExternalLink size={12} />
-        </button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+          <button
+            type="button"
+            className="btn btn-sm"
+            title="Abrir Biblioteca e Leitor completos"
+            onClick={() => void openFullAppTab()}
+          >
+            App <ExternalLink size={12} />
+          </button>
+          {boundTabIdRef.current && (
+            <button
+              type="button"
+              className="btn-icon"
+              title="Desativar BalanceReader nesta aba"
+              aria-label="Desativar BalanceReader nesta aba"
+              onClick={() => void disablePanelForTab(boundTabIdRef.current!)}
+            >
+              <PowerOff size={15} />
+            </button>
+          )}
+        </div>
       </header>
 
       {/* Active tab status banner */}

@@ -2,9 +2,11 @@ import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
 import { DEFAULT_SETTINGS } from '../data/defaultSettings';
 import { SAMPLE_DOCUMENTS } from '../data/sampleDocuments';
 import type {
+  AiProviderMode,
   AppSettings,
   BackupPayload,
   DocumentChatHistory,
+  ModelTokenStats,
   ReaderDocument,
   ReadingTheme,
   StoredImage,
@@ -13,7 +15,7 @@ import type {
 } from '../types/models';
 
 const DB_NAME = 'balance-reader-db';
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 
 const LS_COLOR_SCHEME = 'br-color-scheme';
 const LS_READING_THEME = 'br-reading-theme';
@@ -50,6 +52,10 @@ interface BalanceReaderDB extends DBSchema {
     value: StoredImage;
     indexes: { byDocument: string };
   };
+  tokenUsage: {
+    key: string;
+    value: ModelTokenStats;
+  };
   meta: {
     key: string;
     value: unknown;
@@ -80,6 +86,9 @@ function getDb(): Promise<IDBPDatabase<BalanceReaderDB>> {
         if (!db.objectStoreNames.contains('documentImages')) {
           const imgStore = db.createObjectStore('documentImages', { keyPath: 'id' });
           imgStore.createIndex('byDocument', 'documentId');
+        }
+        if (!db.objectStoreNames.contains('tokenUsage')) {
+          db.createObjectStore('tokenUsage', { keyPath: 'key' });
         }
         if (!db.objectStoreNames.contains('meta')) {
           db.createObjectStore('meta');
@@ -308,6 +317,70 @@ export async function putLookupCache(entry: WordLookupCacheEntry): Promise<void>
 export async function clearLookupCache(): Promise<void> {
   const db = await getDb();
   await db.clear('lookupCache');
+}
+
+function getLocalTodayKey(): string {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+export async function recordTokenUsage(params: {
+  provider: AiProviderMode;
+  model: string;
+  inputTokens: number;
+  outputTokens: number;
+  thinkingTokens?: number;
+  totalTokens?: number;
+}): Promise<ModelTokenStats> {
+  const db = await getDb();
+  const cleanModel = (params.model || 'default').trim();
+  const key = `${params.provider}::${cleanModel}`;
+  const today = getLocalTodayKey();
+
+  const existing = await db.get('tokenUsage', key);
+  const input = Math.max(0, Math.round(params.inputTokens || 0));
+  const output = Math.max(0, Math.round(params.outputTokens || 0));
+  const thinking = Math.max(0, Math.round(params.thinkingTokens || 0));
+  const total = Math.max(0, Math.round(params.totalTokens || input + output + thinking));
+
+  const isSameDay = existing?.todayDate === today;
+  const updated: ModelTokenStats = {
+    key,
+    provider: params.provider,
+    model: cleanModel,
+    requests: (existing?.requests ?? 0) + 1,
+    inputTokens: (existing?.inputTokens ?? 0) + input,
+    outputTokens: (existing?.outputTokens ?? 0) + output,
+    thinkingTokens: (existing?.thinkingTokens ?? 0) + thinking,
+    totalTokens: (existing?.totalTokens ?? 0) + total,
+    todayDate: today,
+    todayRequests: (isSameDay ? existing?.todayRequests ?? 0 : 0) + 1,
+    todayTokens: (isSameDay ? existing?.todayTokens ?? 0 : 0) + total,
+    lastUsedAt: Date.now(),
+  };
+
+  await db.put('tokenUsage', updated);
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('br-token-usage-updated'));
+  }
+  return updated;
+}
+
+export async function getAllTokenUsage(): Promise<ModelTokenStats[]> {
+  const db = await getDb();
+  const all = await db.getAll('tokenUsage');
+  return all.sort((a, b) => b.lastUsedAt - a.lastUsedAt);
+}
+
+export async function clearTokenUsage(): Promise<void> {
+  const db = await getDb();
+  await db.clear('tokenUsage');
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('br-token-usage-updated'));
+  }
 }
 
 export async function exportBackupJson(): Promise<BackupPayload> {

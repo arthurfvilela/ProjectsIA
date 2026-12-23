@@ -23,6 +23,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   mobileInspectorMode: 'bottom-sheet',
   inspectorSections: DEFAULT_INSPECTOR_ORDER.map((key) => ({ key, enabled: true })),
   autoLoadContextAi: true,
+  economyMode: true,
+  autoIndexOnUpload: true,
   aiConfig: {
     provider: 'free-smart',
     apiKey: '',

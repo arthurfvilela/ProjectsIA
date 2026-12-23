@@ -24,6 +24,7 @@ export interface PendingExtensionAction {
 interface ChromeLike {
   tabs?: {
     query: (q: { active: boolean; currentWindow: boolean }) => Promise<ActiveTabInfo[]>;
+    get: (tabId: number) => Promise<ActiveTabInfo>;
     sendMessage: (tabId: number, msg: unknown) => Promise<{ ok?: boolean; data?: ExtractedPageContent }>;
     onActivated?: {
       addListener: (cb: () => void) => void;
@@ -40,8 +41,12 @@ interface ChromeLike {
   runtime?: {
     sendMessage: (msg: unknown) => Promise<{ ok?: boolean; dataUrl?: string; error?: string }>;
     onMessage?: {
-      addListener: (cb: (msg: { type?: string; payload?: unknown }) => void) => void;
-      removeListener: (cb: (msg: { type?: string; payload?: unknown }) => void) => void;
+      addListener: (
+        cb: (msg: { type?: string; tabId?: number; payload?: unknown }, sender?: { tab?: { id?: number } }) => void,
+      ) => void;
+      removeListener: (
+        cb: (msg: { type?: string; tabId?: number; payload?: unknown }, sender?: { tab?: { id?: number } }) => void,
+      ) => void;
     };
   };
   storage?: {
@@ -75,6 +80,26 @@ export async function queryActiveTab(): Promise<ActiveTabInfo | null> {
     return tab ?? null;
   } catch {
     return null;
+  }
+}
+
+export async function getTabById(tabId: number): Promise<ActiveTabInfo | null> {
+  const chromeApi = getChromeApi();
+  if (!chromeApi?.tabs?.get) return null;
+  try {
+    return (await chromeApi.tabs.get(tabId)) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function disablePanelForTab(tabId: number): Promise<void> {
+  const chromeApi = getChromeApi();
+  if (!chromeApi?.runtime?.sendMessage) return;
+  try {
+    await chromeApi.runtime.sendMessage({ type: 'DISABLE_SIDE_PANEL_FOR_TAB', tabId });
+  } catch {
+    // Ignore
   }
 }
 
@@ -127,15 +152,18 @@ export async function openFullAppTab(): Promise<void> {
   await chromeApi.runtime.sendMessage({ type: 'OPEN_FULL_APP' });
 }
 
-export async function consumePendingAction(): Promise<PendingExtensionAction | null> {
+export async function consumePendingAction(tabId?: number | null): Promise<PendingExtensionAction | null> {
   const chromeApi = getChromeApi();
   if (!chromeApi?.storage?.session?.get) return null;
+  const keys = tabId ? [`pendingAction_${tabId}`, 'pendingAction'] : ['pendingAction'];
   try {
-    const stored = await chromeApi.storage.session.get('pendingAction');
-    const action = stored?.pendingAction as PendingExtensionAction | undefined;
-    if (action) {
-      await chromeApi.storage.session.remove('pendingAction');
-      return action;
+    for (const key of keys) {
+      const stored = await chromeApi.storage.session.get(key);
+      const action = stored?.[key] as PendingExtensionAction | undefined;
+      if (action) {
+        await chromeApi.storage.session.remove(key);
+        return action;
+      }
     }
   } catch {
     // Ignore

@@ -50,7 +50,7 @@ interface AppContextValue {
   activeDocumentId: string | null;
   activeDocument: ReaderDocument | null;
   openDocument: (id: string) => void;
-  importFile: (file: File) => Promise<ReaderDocument>;
+  importFile: (file: File, sourceUrl?: string) => Promise<ReaderDocument>;
   createPastedDocument: (params: {
     title: string;
     text: string;
@@ -181,7 +181,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   );
 
   const importFile = useCallback(
-    async (file: File): Promise<ReaderDocument> => {
+    async (file: File, sourceUrl?: string): Promise<ReaderDocument> => {
       const parsed = await parseUploadedFile(file);
       const sampleText = parsed.paragraphs
         .slice(0, 18)
@@ -214,7 +214,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         title: parsed.title,
         author: parsed.author,
         format: parsed.format,
-        fileName: file.name,
+        fileName: sourceUrl || file.name,
         sourceLanguage,
         targetLanguageOverride: null,
         paragraphs: parsed.paragraphs,
@@ -232,8 +232,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       upsertLocalDoc(newDoc);
       setActiveDocumentId(newDoc.id);
 
-      // Automatically read and build full AI context on upload when token is configured
-      if (hasUsableCloudAi(settings.aiConfig)) {
+      // Automatically read and build full AI context on upload when enabled and token is configured
+      if (settings.autoIndexOnUpload && hasUsableCloudAi(settings.aiConfig)) {
         void runBackgroundIndexing(newDoc, settings);
       }
 
@@ -279,7 +279,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       upsertLocalDoc(newDoc);
       setActiveDocumentId(newDoc.id);
 
-      if (hasUsableCloudAi(settings.aiConfig)) {
+      if (settings.autoIndexOnUpload && hasUsableCloudAi(settings.aiConfig)) {
         void runBackgroundIndexing(newDoc, settings);
       }
 
