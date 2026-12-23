@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import { DocumentChatDrawer } from '../components/DocumentChatDrawer';
+import { ImageInspectorContent } from '../components/ImageInspectorContent';
 import { PdfOriginalViewer } from '../components/PdfOriginalViewer';
 import { WordInspectorContent } from '../components/WordInspectorContent';
 import { useApp } from '../context/AppContext';
@@ -26,7 +27,15 @@ import {
   getWordsFromParagraph,
   tokenizeParagraph,
 } from '../engine/textProcessor';
-import type { FontFamily, ReadingTheme, WordLookupResult, WordSelection } from '../types/models';
+import { getDocumentImagesByDoc } from '../storage/db';
+import type {
+  FontFamily,
+  ImageSelection,
+  ReadingTheme,
+  StoredImage,
+  WordLookupResult,
+  WordSelection,
+} from '../types/models';
 
 const SUPPORTS_ANCHOR_POSITIONING =
   typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('position-area: block-end');
@@ -61,6 +70,8 @@ export function ReaderView() {
 
   const isMobile = useIsMobile(820);
   const [selection, setSelection] = useState<WordSelection | null>(null);
+  const [selectedImage, setSelectedImage] = useState<ImageSelection | null>(null);
+  const [docImagesMap, setDocImagesMap] = useState<Map<string, StoredImage>>(() => new Map());
   const [sheetExpanded, setSheetExpanded] = useState(false);
 
   const [showContextModal, setShowContextModal] = useState(false);
@@ -92,9 +103,9 @@ export function ReaderView() {
   const currentParagraphRef = useRef(0);
   const inspectorMode = isMobile ? settings.mobileInspectorMode : settings.desktopInspectorMode;
   const isSplitMode = !isMobile && inspectorMode === 'split';
-  // On desktop Web, dock a clean side panel (no blur/backdrop) whenever a word or AI chat is open
+  // On desktop Web, dock a clean side panel (no blur/backdrop) whenever a word, image or AI chat is open
   const isDesktopSidebarOpen =
-    !isMobile && (showChatDrawer || (isSplitMode && selection !== null));
+    !isMobile && (showChatDrawer || (isSplitMode && (selection !== null || selectedImage !== null)));
   const isIndexingThisDoc = Boolean(activeDocument && indexingDocIds.includes(activeDocument.id));
 
   const savedTermsSet = useMemo(() => {
@@ -118,9 +129,10 @@ export function ReaderView() {
 
   const normSearchQuery = useMemo(() => normalizeText(searchQuery), [searchQuery]);
 
-  // Reset transient UI when switching document
+  // Reset transient UI and load embedded images when switching document
   useEffect(() => {
     setSelection(null);
+    setSelectedImage(null);
     setSessionHistory([]);
     setSheetExpanded(false);
     setShowSearchBar(false);
@@ -132,6 +144,23 @@ export function ReaderView() {
     setIsReaderChromeHidden(false);
     lastScrollYRef.current = 0;
     currentParagraphRef.current = activeDocument?.lastParagraphIndex ?? 0;
+
+    let alive = true;
+    if (activeDocument?.id) {
+      getDocumentImagesByDoc(activeDocument.id)
+        .then((list) => {
+          if (!alive) return;
+          setDocImagesMap(new Map(list.map((img) => [img.id, img])));
+        })
+        .catch(() => {
+          if (alive) setDocImagesMap(new Map());
+        });
+    } else {
+      setDocImagesMap(new Map());
+    }
+    return () => {
+      alive = false;
+    };
   }, [activeDocument?.id, setIsReaderChromeHidden]);
 
   // Scroll to saved reading position on initial load of a document
@@ -325,10 +354,22 @@ export function ReaderView() {
         anchorId: `--active-word`,
       };
       setSelection(newSelection);
+      setSelectedImage(null);
       setDesktopSidebarTab('inspector');
       setSheetExpanded(false);
     },
     [activeDocument, setIsReaderChromeHidden],
+  );
+
+  const handleSelectImage = useCallback(
+    (imgSelection: ImageSelection) => {
+      setIsReaderChromeHidden(false);
+      setSelection(null);
+      setSelectedImage(imgSelection);
+      setDesktopSidebarTab('inspector');
+      setSheetExpanded(true);
+    },
+    [setIsReaderChromeHidden],
   );
 
   const handlePdfWordClick = useCallback(
@@ -339,6 +380,7 @@ export function ReaderView() {
         Math.max(0, activeDocument.paragraphs.length - 1),
         Math.floor((pageNum / Math.max(1, activeDocument.paragraphs.length)) * activeDocument.paragraphs.length),
       );
+      setSelectedImage(null);
       setSelection({
         documentId: activeDocument.id,
         paragraphIndex: approxParagraph,
@@ -420,6 +462,7 @@ export function ReaderView() {
     (prompt: string) => {
       if (isMobile) {
         setSelection(null);
+        setSelectedImage(null);
       }
       setChatInitialPrompt(prompt);
       setShowChatDrawer(true);
@@ -459,7 +502,14 @@ export function ReaderView() {
           ? 'reader-font-dyslexic'
           : 'reader-font-serif';
 
-  const inspectorNode = selection ? (
+  const inspectorNode = selectedImage ? (
+    <ImageInspectorContent
+      doc={activeDocument}
+      image={selectedImage}
+      onClose={() => setSelectedImage(null)}
+      onAskInChat={handleAskInChat}
+    />
+  ) : selection ? (
     <WordInspectorContent
       doc={activeDocument}
       selection={selection}
@@ -650,7 +700,11 @@ export function ReaderView() {
 
       <div className={`reader-layout ${isDesktopSidebarOpen ? 'is-split' : ''}`}>
         {viewMode === 'pdf' && activeDocument.hasOriginalPdf ? (
-          <PdfOriginalViewer doc={activeDocument} onSelectWord={handlePdfWordClick} />
+          <PdfOriginalViewer
+            doc={activeDocument}
+            onSelectWord={handlePdfWordClick}
+            onSelectImageRegion={handleSelectImage}
+          />
         ) : (
           <div
             className="reader-scroll-pane"
@@ -676,6 +730,62 @@ export function ReaderView() {
               </div>
 
               {activeDocument.paragraphs.map((paragraph, pIdx) => {
+                // Render embedded images preserved from EPUB, PDF or Markdown
+                if (paragraph.imageId || paragraph.imageUrl) {
+                  const storedImg = paragraph.imageId ? docImagesMap.get(paragraph.imageId) : undefined;
+                  const src = storedImg?.dataUrl ?? paragraph.imageUrl;
+                  if (src) {
+                    const surrounding = [
+                      activeDocument.paragraphs[pIdx - 1]?.text,
+                      activeDocument.paragraphs[pIdx + 1]?.text,
+                    ]
+                      .filter(Boolean)
+                      .join(' ')
+                      .slice(0, 600);
+                    return (
+                      <figure
+                        key={paragraph.id}
+                        data-p-index={pIdx}
+                        ref={(el) => {
+                          paragraphRefs.current[pIdx] = el;
+                        }}
+                        className="reader-figure"
+                      >
+                        <button
+                          type="button"
+                          className={`reader-figure-btn ${selectedImage?.id === (paragraph.imageId ?? paragraph.id) ? 'is-selected' : ''}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleSelectImage({
+                              id: paragraph.imageId ?? paragraph.id,
+                              documentId: activeDocument.id,
+                              paragraphIndex: pIdx,
+                              dataUrl: src,
+                              mimeType: storedImg?.mimeType ?? 'image/jpeg',
+                              caption: paragraph.imageCaption,
+                              surroundingText: surrounding,
+                              sourceLabel: paragraph.imageCaption || `Figura · §${pIdx + 1}`,
+                            });
+                          }}
+                        >
+                          <img
+                            src={src}
+                            alt={paragraph.imageCaption || 'Imagem do documento'}
+                            className="reader-figure-img"
+                            loading="lazy"
+                          />
+                          <span className="reader-figure-badge">
+                            <Sparkles size={12} /> Analisar com IA
+                          </span>
+                        </button>
+                        {paragraph.imageCaption && (
+                          <figcaption className="reader-figure-caption">{paragraph.imageCaption}</figcaption>
+                        )}
+                      </figure>
+                    );
+                  }
+                }
+
                 const tokens = tokenizeParagraph(paragraph.text);
                 const isDeferred = pIdx >= 12 && !searchMatchParagraphSet.has(pIdx);
                 const Tag = paragraph.isHeading ? 'h2' : 'p';
@@ -759,7 +869,7 @@ export function ReaderView() {
                   className={`sidebar-tab-btn ${desktopSidebarTab === 'inspector' ? 'is-active' : ''}`}
                   onClick={() => setDesktopSidebarTab('inspector')}
                 >
-                  Palavra
+                  {selectedImage ? 'Imagem' : 'Palavra'}
                 </button>
                 <button
                   type="button"
@@ -781,6 +891,7 @@ export function ReaderView() {
                 aria-label="Fechar barra lateral"
                 onClick={() => {
                   setSelection(null);
+                  setSelectedImage(null);
                   setShowChatDrawer(false);
                 }}
               >
@@ -855,31 +966,37 @@ export function ReaderView() {
         </button>
       )}
 
-      {/* Floating Popover Mode */}
-      {selection && inspectorMode === 'floating' && (
+      {/* Floating Popover Mode (also supports images when desktop is set to floating) */}
+      {(selection || selectedImage) && inspectorMode === 'floating' && (
         <div
           ref={floatingRef}
-          className={`floating-inspector ${SUPPORTS_ANCHOR_POSITIONING ? 'use-anchor' : ''}`}
+          className={`floating-inspector ${selection && SUPPORTS_ANCHOR_POSITIONING ? 'use-anchor' : ''}`}
           style={
-            SUPPORTS_ANCHOR_POSITIONING
+            selection && SUPPORTS_ANCHOR_POSITIONING
               ? ({ positionAnchor: '--active-word' } as React.CSSProperties)
               : { top: `${fallbackPos.top}px`, left: `${fallbackPos.left}px` }
           }
           role="dialog"
-          aria-label={`Consulta de "${selection.term}"`}
+          aria-label={selectedImage ? 'Análise de imagem' : `Consulta de "${selection?.term}"`}
         >
           {inspectorNode}
         </div>
       )}
 
-      {/* Mobile 2-Stage Bottom Sheet */}
-      {selection && isMobile && inspectorMode === 'bottom-sheet' && (
+      {/* Mobile 2-Stage Bottom Sheet (Word or Image) */}
+      {(selection || selectedImage) && isMobile && inspectorMode === 'bottom-sheet' && (
         <>
-          <div className="sheet-backdrop" onClick={() => setSelection(null)} />
+          <div
+            className="sheet-backdrop"
+            onClick={() => {
+              setSelection(null);
+              setSelectedImage(null);
+            }}
+          />
           <div
             className={`mobile-sheet ${sheetExpanded ? '' : 'is-compact'}`}
             role="dialog"
-            aria-label={`Consulta de "${selection.term}"`}
+            aria-label={selectedImage ? 'Análise de imagem' : `Consulta de "${selection?.term}"`}
           >
             <button
               type="button"

@@ -26,6 +26,7 @@ import {
   importBackupJson,
   loadInitialData,
   saveDocument,
+  saveDocumentImages,
   saveFileBlob,
   saveSettings,
   saveVocabularyEntry,
@@ -197,6 +198,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
           mimeType: file.type || 'application/pdf',
           buffer: parsed.originalBuffer,
         });
+      }
+
+      if (parsed.images && parsed.images.length > 0) {
+        await saveDocumentImages(
+          parsed.images.map((img) => ({
+            ...img,
+            documentId: docId,
+          })),
+        );
       }
 
       const newDoc: ReaderDocument = {

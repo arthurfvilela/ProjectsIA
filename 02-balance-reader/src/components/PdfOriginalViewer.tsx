@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from 'react';
-import { ChevronLeft, ChevronRight, Loader2, ZoomIn, ZoomOut } from 'lucide-react';
+import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
+import { ChevronLeft, ChevronRight, Crop, Loader2, ZoomIn, ZoomOut } from 'lucide-react';
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import { cropCanvasRegion } from '../engine/imageUtils';
 import { getFileBlob } from '../storage/db';
-import type { ReaderDocument } from '../types/models';
+import type { ImageSelection, ReaderDocument } from '../types/models';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -20,11 +21,17 @@ interface PdfTextOverlayItem {
 interface PdfOriginalViewerProps {
   doc: ReaderDocument;
   onSelectWord: (word: string, sentence: string, pageNum: number, el: HTMLElement) => void;
+  onSelectImageRegion?: (image: ImageSelection) => void;
 }
 
-export function PdfOriginalViewer({ doc, onSelectWord }: PdfOriginalViewerProps) {
+export function PdfOriginalViewer({
+  doc,
+  onSelectWord,
+  onSelectImageRegion,
+}: PdfOriginalViewerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const pageTextRef = useRef<string>('');
 
   const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
   const [numPages, setNumPages] = useState(0);
@@ -34,6 +41,10 @@ export function PdfOriginalViewer({ doc, onSelectWord }: PdfOriginalViewerProps)
   const [error, setError] = useState<string | null>(null);
   const [pageSize, setPageSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
   const [wordOverlays, setWordOverlays] = useState<PdfTextOverlayItem[]>([]);
+
+  const [cropMode, setCropMode] = useState(false);
+  const [dragStart, setDragStart] = useState<{ x: number; y: number } | null>(null);
+  const [cropRect, setCropRect] = useState<{ x: number; y: number; width: number; height: number } | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -124,6 +135,7 @@ export function PdfOriginalViewer({ doc, onSelectWord }: PdfOriginalViewerProps)
         .join(' ')
         .replace(/\s+/g, ' ')
         .trim();
+      pageTextRef.current = fullPageText;
 
       const overlays: PdfTextOverlayItem[] = [];
       let itemIdx = 0;
@@ -195,6 +207,57 @@ export function PdfOriginalViewer({ doc, onSelectWord }: PdfOriginalViewerProps)
     );
   }
 
+  const handleCropPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!cropMode) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setDragStart({ x, y });
+    setCropRect({ x, y, width: 0, height: 0 });
+  };
+
+  const handleCropPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!cropMode || !dragStart) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const curX = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
+    const curY = Math.max(0, Math.min(rect.height, e.clientY - rect.top));
+    setCropRect({
+      x: Math.min(dragStart.x, curX),
+      y: Math.min(dragStart.y, curY),
+      width: Math.abs(curX - dragStart.x),
+      height: Math.abs(curY - dragStart.y),
+    });
+  };
+
+  const handleCropPointerUp = () => {
+    if (!cropMode || !dragStart || !cropRect || !canvasRef.current) {
+      setDragStart(null);
+      setCropRect(null);
+      return;
+    }
+    const finalRect = cropRect;
+    setDragStart(null);
+    setCropRect(null);
+
+    if (finalRect.width >= 24 && finalRect.height >= 24 && onSelectImageRegion) {
+      const cropped = cropCanvasRegion(canvasRef.current, finalRect);
+      if (cropped) {
+        setCropMode(false);
+        onSelectImageRegion({
+          id: `crop-p${pageNumber}-${Date.now()}`,
+          documentId: doc.id,
+          paragraphIndex: doc.lastParagraphIndex,
+          dataUrl: cropped.dataUrl,
+          mimeType: cropped.mimeType,
+          caption: `Recorte da página ${pageNumber}`,
+          surroundingText: pageTextRef.current.slice(0, 800),
+          sourceLabel: `Recorte · Pág. ${pageNumber}`,
+        });
+      }
+    }
+  };
+
   return (
     <div className="pdf-viewer-shell" ref={containerRef}>
       <div className="pdf-controls-bar">
@@ -232,7 +295,21 @@ export function PdfOriginalViewer({ doc, onSelectWord }: PdfOriginalViewerProps)
           </button>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
+          {onSelectImageRegion && (
+            <button
+              type="button"
+              className={`btn btn-sm ${cropMode ? 'btn-primary' : ''}`}
+              title="Arraste sobre qualquer gráfico, tabela ou equação para analisar com IA"
+              onClick={() => {
+                setCropMode((prev) => !prev);
+                setDragStart(null);
+                setCropRect(null);
+              }}
+            >
+              <Crop size={14} /> {cropMode ? 'Cancelar recorte' : 'Recortar figura (IA)'}
+            </button>
+          )}
           <button
             type="button"
             className="btn-icon"
@@ -257,7 +334,9 @@ export function PdfOriginalViewer({ doc, onSelectWord }: PdfOriginalViewerProps)
       </div>
 
       <p className="field-hint" style={{ textAlign: 'center', margin: 0 }}>
-        Layout original preservado — toque em qualquer palavra da página para consultar contexto e IA.
+        {cropMode
+          ? 'Arraste sobre o gráfico, tabela ou equação que deseja analisar com IA.'
+          : 'Layout original preservado — toque em qualquer palavra ou use "Recortar figura (IA)".'}
       </p>
 
       <div className="pdf-page-scroll">
@@ -287,6 +366,27 @@ export function PdfOriginalViewer({ doc, onSelectWord }: PdfOriginalViewerProps)
               />
             ))}
           </div>
+
+          {cropMode && (
+            <div
+              className="pdf-crop-layer"
+              onPointerDown={handleCropPointerDown}
+              onPointerMove={handleCropPointerMove}
+              onPointerUp={handleCropPointerUp}
+            >
+              {cropRect && cropRect.width > 4 && cropRect.height > 4 && (
+                <div
+                  className="pdf-crop-rect"
+                  style={{
+                    left: `${cropRect.x}px`,
+                    top: `${cropRect.y}px`,
+                    width: `${cropRect.width}px`,
+                    height: `${cropRect.height}px`,
+                  }}
+                />
+              )}
+            </div>
+          )}
         </div>
       </div>
     </div>

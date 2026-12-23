@@ -1,8 +1,10 @@
-# BalanceReader v2.1.0
+# BalanceReader v2.2.0
 
 Leitor inteligente para **Web (PWA)** e **Android (Capacitor)** focado em leitura de livros, artigos técnicos, poesia e textos em idiomas estrangeiros.
 
-### Principais recursos (v2.1.0)
+### Principais recursos (v2.2.0)
+- **Imagens no Modo Leitura + Análise Multimodal com IA:** preserva imagens em **EPUB**, **Markdown** e imagens embutidas de **PDF** (IndexedDB v3, custo R$ 0). Clique em qualquer imagem — ou use **Recortar figura (IA)** no **Modo PDF Original** para selecionar qualquer gráfico, tabela ou equação — e faça perguntas diretamente sobre ela com **Gemini**, **Groq (Llama 4 Scout)** ou **OpenRouter**.
+- **Botão “Aprofundar no Chat com IA” reposicionado:** agora aparece logo abaixo de **Explicação no Contexto** (entre ela e **Definição**).
 - **Seletor Intuitivo de Modelos IA:** catálogo pronto com badges (`Recomendado`, `Maior cota grátis`, `Estável`, `Ultrarrápido`) para **Gemini**, **Groq**, **OpenRouter** e **Ollama**, botão **Atualizar** para puxar os modelos liberados na sua conta, proteção contra modelo vazio/trocado entre provedores e auto-fallback se um modelo estiver indisponível.
 - **Barra Lateral Acoplada no Desktop (Web) sem blur:** clicar numa palavra ou em **Perguntar à IA** abre uma barra lateral limpa ao lado do texto (com abas `Palavra` | `Chat IA`), sem escurecer nem borrar a leitura. Clicar em citações `§N` rola o texto à esquerda mantendo o chat aberto.
 - **PDF Inteligente + Modo Original Fiel:** parser v2 com detecção automática de 2 colunas, remoção de cabeçalhos/rodapés repetitivos, reconstrução de parágrafos e **alternância instantânea para o PDF original** (com palavras clicáveis sobre a página real).

@@ -1,8 +1,9 @@
 import JSZip from 'jszip';
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import type { DocumentChapter, DocumentFormat, DocumentParagraph } from '../types/models';
+import type { DocumentChapter, DocumentFormat, DocumentParagraph, StoredImage } from '../types/models';
 import { extractChaptersFromParagraphs } from './contextIndex';
+import { compressBlobToDataUrl, pdfImageObjectToDataUrl } from './imageUtils';
 import { splitIntoParagraphs } from './textProcessor';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -14,6 +15,7 @@ export interface ParsedFileResult {
   paragraphs: DocumentParagraph[];
   chapters: DocumentChapter[];
   originalBuffer?: ArrayBuffer;
+  images?: StoredImage[];
 }
 
 function stripExtension(fileName: string): string {
@@ -92,7 +94,72 @@ async function parseEpubFile(file: File): Promise<ParsedFileResult> {
 
   const paragraphs: DocumentParagraph[] = [];
   const chapters: DocumentChapter[] = [];
+  const images: StoredImage[] = [];
   let pIndex = 0;
+  let imgCounter = 0;
+  const MAX_EPUB_IMAGES = 60;
+
+  const guessImageMime = (path: string): string => {
+    const ext = path.toLowerCase().split('.').pop() ?? '';
+    if (ext === 'png') return 'image/png';
+    if (ext === 'webp') return 'image/webp';
+    if (ext === 'gif') return 'image/gif';
+    if (ext === 'svg') return 'image/svg+xml';
+    return 'image/jpeg';
+  };
+
+  const extractEpubImage = async (
+    imgEl: Element,
+    chapterPath: string,
+    caption?: string,
+    chapterTitle?: string,
+  ) => {
+    if (images.length >= MAX_EPUB_IMAGES) return;
+    const rawSrc = imgEl.getAttribute('src') || imgEl.getAttribute('xlink:href');
+    if (!rawSrc || rawSrc.startsWith('http://') || rawSrc.startsWith('https://')) return;
+
+    try {
+      const resolvedPath = resolveRelativePath(chapterPath, decodeURIComponent(rawSrc));
+      const zipImg =
+        zip.file(resolvedPath) ?? zip.file(decodeURIComponent(resolvedPath));
+      if (!zipImg) return;
+
+      const bytes = await zipImg.async('uint8array');
+      const mime = guessImageMime(resolvedPath);
+      if (mime === 'image/svg+xml') return;
+      const blob = new Blob([bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer], { type: mime });
+      const encoded = await compressBlobToDataUrl(blob, 1280, 0.84);
+      if (!encoded) return;
+      // Skip tiny decorative icons
+      if (encoded.width < 48 && encoded.height < 48) return;
+
+      const imageId = `img-${Date.now()}-${imgCounter}`;
+      imgCounter += 1;
+      images.push({
+        id: imageId,
+        documentId: '',
+        mimeType: encoded.mimeType,
+        dataUrl: encoded.dataUrl,
+        width: encoded.width,
+        height: encoded.height,
+      });
+
+      const altText = (caption || imgEl.getAttribute('alt') || '').replace(/\s+/g, ' ').trim();
+      paragraphs.push({
+        id: `epub-img-${pIndex}`,
+        index: pIndex,
+        text: altText || '[Imagem do documento]',
+        chapterTitle,
+        imageId,
+        imageCaption: altText || undefined,
+        imageWidth: encoded.width,
+        imageHeight: encoded.height,
+      });
+      pIndex += 1;
+    } catch {
+      // Never abort EPUB import on a single broken image
+    }
+  };
 
   for (const idref of spineIds) {
     const item = manifestMap.get(idref);
@@ -107,14 +174,32 @@ async function parseEpubFile(file: File): Promise<ParsedFileResult> {
     const chapterTitle = chapterDoc.querySelector('h1, h2, title')?.textContent?.trim();
     const startPIndex = pIndex;
 
-    chapterDoc.querySelectorAll('script, style, nav, svg').forEach((el) => el.remove());
+    chapterDoc.querySelectorAll('script, style, nav').forEach((el) => el.remove());
 
-    const blocks = chapterDoc.body?.querySelectorAll('h1, h2, h3, h4, p, blockquote, li');
+    const blocks = chapterDoc.body?.querySelectorAll('h1, h2, h3, h4, p, blockquote, li, figure, img');
     if (blocks && blocks.length > 0) {
-      blocks.forEach((el) => {
-        const text = (el.textContent ?? '').replace(/\s+/g, ' ').trim();
-        if (!text) return;
+      for (const el of Array.from(blocks)) {
         const tag = el.tagName.toLowerCase();
+        // Avoid duplicating elements nested inside a <figure> already handled
+        if (tag === 'img' && el.closest('figure')) continue;
+        if (tag === 'p' && el.closest('figure')) continue;
+
+        if (tag === 'figure') {
+          const figImg = el.querySelector('img');
+          const figCaption = el.querySelector('figcaption')?.textContent?.trim();
+          if (figImg) {
+            await extractEpubImage(figImg, chapterPath, figCaption, chapterTitle);
+          }
+          continue;
+        }
+
+        if (tag === 'img') {
+          await extractEpubImage(el, chapterPath, undefined, chapterTitle);
+          continue;
+        }
+
+        const text = (el.textContent ?? '').replace(/\s+/g, ' ').trim();
+        if (!text) continue;
         paragraphs.push({
           id: `epub-p-${pIndex}`,
           index: pIndex,
@@ -123,7 +208,7 @@ async function parseEpubFile(file: File): Promise<ParsedFileResult> {
           chapterTitle,
         });
         pIndex += 1;
-      });
+      }
     } else {
       const fallbackText = chapterDoc.body?.textContent ?? '';
       const parsedFallback = splitIntoParagraphs(fallbackText, 'epub-p', chapterTitle, pIndex);
@@ -151,6 +236,7 @@ async function parseEpubFile(file: File): Promise<ParsedFileResult> {
     format: 'epub',
     paragraphs,
     chapters: chapters.length > 0 ? chapters : extractChaptersFromParagraphs(paragraphs),
+    images,
   };
 }
 
@@ -310,7 +396,15 @@ async function parsePdfFile(file: File): Promise<ParsedFileResult> {
     // Ignore metadata read issues
   }
 
-  const allPageLines: Array<{ pageHeight: number; lines: PdfLine[] }> = [];
+  const allPageLines: Array<{
+    pageNum: number;
+    pageHeight: number;
+    lines: PdfLine[];
+    images: Array<{ imageId: string; width: number; height: number }>;
+  }> = [];
+  const extractedImages: StoredImage[] = [];
+  const MAX_PDF_IMAGES = 40;
+  let pdfImgCounter = 0;
   const globalFontSizes: number[] = [];
   const edgeLineCounts = new Map<string, number>();
 
@@ -338,6 +432,50 @@ async function parsePdfFile(file: File): Promise<ParsedFileResult> {
       ? [...groupRunsIntoLines(colSplit.left), ...groupRunsIntoLines(colSplit.right)]
       : groupRunsIntoLines(runs);
 
+    // Extract embedded raster images from this page (isolated so failures never break text)
+    const pageImages: Array<{ imageId: string; width: number; height: number }> = [];
+    if (extractedImages.length < MAX_PDF_IMAGES) {
+      try {
+        const opList = await page.getOperatorList();
+        const seenObjNames = new Set<string>();
+        for (let i = 0; i < opList.fnArray.length && extractedImages.length < MAX_PDF_IMAGES; i += 1) {
+          const fn = opList.fnArray[i];
+          if (fn === pdfjsLib.OPS.paintImageXObject || fn === pdfjsLib.OPS.paintInlineImageXObject) {
+            const arg = opList.argsArray[i]?.[0];
+            let imgObj: unknown = null;
+            if (typeof arg === 'string') {
+              if (seenObjNames.has(arg)) continue;
+              seenObjNames.add(arg);
+              if (page.objs.has(arg)) {
+                imgObj = page.objs.get(arg);
+              }
+            } else if (fn === pdfjsLib.OPS.paintInlineImageXObject) {
+              imgObj = arg;
+            }
+            if (!imgObj) continue;
+            const encoded = pdfImageObjectToDataUrl(imgObj, 1280, 0.84);
+            if (!encoded) continue;
+            // Filter out tiny decorative lines/logos
+            if (encoded.width < 70 || encoded.height < 70) continue;
+
+            const imageId = `pdf-img-${Date.now()}-${pdfImgCounter}`;
+            pdfImgCounter += 1;
+            extractedImages.push({
+              id: imageId,
+              documentId: '',
+              mimeType: encoded.mimeType,
+              dataUrl: encoded.dataUrl,
+              width: encoded.width,
+              height: encoded.height,
+            });
+            pageImages.push({ imageId, width: encoded.width, height: encoded.height });
+          }
+        }
+      } catch {
+        // Ignore image extraction errors on exotic PDFs
+      }
+    }
+
     // Track repeated header/footer candidates
     if (pdf.numPages >= 3) {
       const seenOnPage = new Set<string>();
@@ -352,7 +490,7 @@ async function parsePdfFile(file: File): Promise<ParsedFileResult> {
       }
     }
 
-    allPageLines.push({ pageHeight: viewport.height, lines: pageLines });
+    allPageLines.push({ pageNum, pageHeight: viewport.height, lines: pageLines, images: pageImages });
   }
 
   const bodyFontSize = median(globalFontSizes) || 11;
@@ -361,7 +499,7 @@ async function parsePdfFile(file: File): Promise<ParsedFileResult> {
   const paragraphs: DocumentParagraph[] = [];
   let pIndex = 0;
 
-  for (const { pageHeight, lines } of allPageLines) {
+  for (const { pageNum, pageHeight, lines, images: pageImages } of allPageLines) {
     const cleanLines = lines.filter((line) => {
       if (pdf.numPages >= 3) {
         const isEdge = line.y > pageHeight * 0.91 || line.y < pageHeight * 0.09;
@@ -456,6 +594,20 @@ async function parsePdfFile(file: File): Promise<ParsedFileResult> {
     }
 
     flush();
+
+    // Append embedded images extracted from this PDF page
+    for (const img of pageImages) {
+      paragraphs.push({
+        id: `pdf-img-p-${pIndex}`,
+        index: pIndex,
+        text: `Figura da página ${pageNum}`,
+        imageId: img.imageId,
+        imageCaption: `Figura da página ${pageNum}`,
+        imageWidth: img.width,
+        imageHeight: img.height,
+      });
+      pIndex += 1;
+    }
   }
 
   if (paragraphs.length === 0) {
@@ -471,7 +623,33 @@ async function parsePdfFile(file: File): Promise<ParsedFileResult> {
     paragraphs,
     chapters: extractChaptersFromParagraphs(paragraphs),
     originalBuffer: preservedBuffer,
+    images: extractedImages,
   };
+}
+
+function parseMarkdownWithImages(raw: string): DocumentParagraph[] {
+  const baseParagraphs = splitIntoParagraphs(raw, 'md-p');
+  const result: DocumentParagraph[] = [];
+  let idx = 0;
+
+  for (const p of baseParagraphs) {
+    const imgMatch = p.text.match(/^!\[([^\]]*)\]\((https?:\/\/[^\s)]+|data:image\/[^\s)]+)\)$/);
+    if (imgMatch) {
+      const alt = imgMatch[1].trim();
+      result.push({
+        id: `md-img-${idx}`,
+        index: idx,
+        text: alt || '[Imagem]',
+        imageUrl: imgMatch[2],
+        imageCaption: alt || undefined,
+      });
+    } else {
+      result.push({ ...p, index: idx });
+    }
+    idx += 1;
+  }
+
+  return result;
 }
 
 export async function parseUploadedFile(file: File): Promise<ParsedFileResult> {
@@ -487,7 +665,7 @@ export async function parseUploadedFile(file: File): Promise<ParsedFileResult> {
 
   if (lower.endsWith('.md') || lower.endsWith('.markdown')) {
     const raw = await file.text();
-    const paragraphs = splitIntoParagraphs(raw, 'md-p');
+    const paragraphs = parseMarkdownWithImages(raw);
     if (paragraphs.length === 0) {
       throw new Error('O arquivo Markdown está vazio.');
     }

@@ -432,6 +432,21 @@ export function WordInspectorContent({
                 {contextError}
               </div>
             )}
+
+            {onAskInChat && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                style={{ width: '100%', marginTop: 4 }}
+                onClick={() =>
+                  onAskInChat(
+                    `Explique melhor "${selection.term}" no contexto desta frase e da obra: "${selection.sentence.slice(0, 140)}"`,
+                  )
+                }
+              >
+                <MessageSquarePlus size={14} /> Aprofundar no Chat com IA
+              </button>
+            )}
           </section>
         );
 
@@ -666,22 +681,6 @@ export function WordInspectorContent({
             </div>
           )}
         </section>
-      )}
-
-      {/* Ask AI Chat shortcut */}
-      {onAskInChat && (
-        <button
-          type="button"
-          className="btn btn-sm"
-          style={{ width: '100%' }}
-          onClick={() =>
-            onAskInChat(
-              `Explique melhor "${selection.term}" no contexto desta frase e da obra: "${selection.sentence.slice(0, 140)}"`,
-            )
-          }
-        >
-          <MessageSquarePlus size={14} /> Aprofundar no Chat com IA
-        </button>
       )}
     </div>
   );

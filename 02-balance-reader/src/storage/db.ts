@@ -7,12 +7,13 @@ import type {
   DocumentChatHistory,
   ReaderDocument,
   ReadingTheme,
+  StoredImage,
   VocabularyEntry,
   WordLookupCacheEntry,
 } from '../types/models';
 
 const DB_NAME = 'balance-reader-db';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 
 const LS_COLOR_SCHEME = 'br-color-scheme';
 const LS_READING_THEME = 'br-reading-theme';
@@ -44,6 +45,11 @@ interface BalanceReaderDB extends DBSchema {
     key: string;
     value: DocumentChatHistory;
   };
+  documentImages: {
+    key: string;
+    value: StoredImage;
+    indexes: { byDocument: string };
+  };
   meta: {
     key: string;
     value: unknown;
@@ -70,6 +76,10 @@ function getDb(): Promise<IDBPDatabase<BalanceReaderDB>> {
         }
         if (!db.objectStoreNames.contains('documentChats')) {
           db.createObjectStore('documentChats', { keyPath: 'documentId' });
+        }
+        if (!db.objectStoreNames.contains('documentImages')) {
+          const imgStore = db.createObjectStore('documentImages', { keyPath: 'id' });
+          imgStore.createIndex('byDocument', 'documentId');
         }
         if (!db.objectStoreNames.contains('meta')) {
           db.createObjectStore('meta');
@@ -193,10 +203,39 @@ export async function saveDocument(doc: ReaderDocument): Promise<void> {
 
 export async function deleteDocumentById(id: string): Promise<void> {
   const db = await getDb();
-  const tx = db.transaction(['documents', 'fileBlobs', 'documentChats'], 'readwrite');
+  const tx = db.transaction(['documents', 'fileBlobs', 'documentChats', 'documentImages'], 'readwrite');
   await tx.objectStore('documents').delete(id);
   await tx.objectStore('fileBlobs').delete(id);
   await tx.objectStore('documentChats').delete(id);
+  const imgKeys = await tx.objectStore('documentImages').index('byDocument').getAllKeys(id);
+  for (const key of imgKeys) {
+    await tx.objectStore('documentImages').delete(key);
+  }
+  await tx.done;
+}
+
+export async function saveDocumentImages(images: StoredImage[]): Promise<void> {
+  if (images.length === 0) return;
+  const db = await getDb();
+  const tx = db.transaction('documentImages', 'readwrite');
+  for (const img of images) {
+    await tx.store.put(img);
+  }
+  await tx.done;
+}
+
+export async function getDocumentImagesByDoc(documentId: string): Promise<StoredImage[]> {
+  const db = await getDb();
+  return db.getAllFromIndex('documentImages', 'byDocument', documentId);
+}
+
+export async function deleteDocumentImagesByDoc(documentId: string): Promise<void> {
+  const db = await getDb();
+  const tx = db.transaction('documentImages', 'readwrite');
+  const keys = await tx.store.index('byDocument').getAllKeys(documentId);
+  for (const key of keys) {
+    await tx.store.delete(key);
+  }
   await tx.done;
 }
 

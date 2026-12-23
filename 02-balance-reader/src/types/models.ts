@@ -6,6 +6,31 @@ export interface DocumentParagraph {
   text: string;
   isHeading?: boolean;
   chapterTitle?: string;
+  imageId?: string;
+  imageUrl?: string;
+  imageCaption?: string;
+  imageWidth?: number;
+  imageHeight?: number;
+}
+
+export interface StoredImage {
+  id: string;
+  documentId: string;
+  mimeType: string;
+  dataUrl: string;
+  width?: number;
+  height?: number;
+}
+
+export interface ImageSelection {
+  id: string;
+  documentId: string;
+  paragraphIndex: number;
+  dataUrl: string;
+  mimeType: string;
+  caption?: string;
+  surroundingText: string;
+  sourceLabel: string;
 }
 
 export interface DocumentChapter {

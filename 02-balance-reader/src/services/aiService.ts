@@ -681,6 +681,180 @@ Pergunta do leitor: ${question}`;
   return { answer, citations, origin: 'ai' };
 }
 
+export async function analyzeImageInContext(params: {
+  doc: ReaderDocument;
+  imageDataUrl: string;
+  mimeType: string;
+  caption?: string;
+  surroundingText: string;
+  question?: string;
+  history?: Array<{ role: 'user' | 'assistant'; content: string }>;
+  settings: AppSettings;
+}): Promise<{ answer: string; origin: 'ai' | 'local'; providerLabel: string }> {
+  const { doc, imageDataUrl, mimeType, caption, surroundingText, question, history, settings } =
+    params;
+
+  if (!hasUsableCloudAi(settings.aiConfig)) {
+    const parts: string[] = [];
+    if (caption) parts.push(`Legenda / descrição encontrada: "${caption}".`);
+    if (surroundingText) parts.push(`Trecho próximo: "${surroundingText.slice(0, 260)}".`);
+    parts.push(
+      'Para analisar visualmente gráficos, diagramas, tabelas ou fórmulas desta imagem com IA, conecte um token gratuito do Google Gemini ou Groq em Ajustes → IA.',
+    );
+    return {
+      answer: parts.join('\n\n'),
+      origin: 'local',
+      providerLabel: 'Modo Gratuito Sem Token',
+    };
+  }
+
+  const targetLangName = getLanguageByCode(
+    doc.targetLanguageOverride || settings.defaultTargetLanguage,
+  ).name;
+
+  const base64Data = imageDataUrl.includes(',') ? imageDataUrl.split(',')[1] : imageDataUrl;
+  const recentQa = (history ?? [])
+    .slice(-4)
+    .map((m) => `${m.role === 'user' ? 'Leitor' : 'IA'}: ${m.content}`)
+    .join('\n');
+
+  const promptText = `Você é um tutor de leitura multimodal integrado ao BalanceReader.
+Responda em ${targetLangName}, de forma clara, objetiva e didática (sem saudações).
+
+Obra: "${doc.title}"
+${doc.contextProfile?.domain ? `Tema: ${doc.contextProfile.domain}` : ''}
+${caption ? `Legenda/título da imagem: "${caption}"` : ''}
+${surroundingText ? `Contexto do texto ao redor: "${surroundingText.slice(0, 700)}"` : ''}
+${recentQa ? `\nPerguntas anteriores sobre esta imagem:\n${recentQa}` : ''}
+
+${
+  question?.trim()
+    ? `Pergunta específica do leitor sobre esta imagem: ${question.trim()}`
+    : 'Explique o que esta imagem, gráfico, diagrama ou tabela mostra, destaque os elementos principais (eixos, rótulos, valores ou fórmulas visíveis) e diga como ela se conecta ao texto.'
+}`;
+
+  const aiConfig = settings.aiConfig;
+
+  if (aiConfig.provider === 'gemini') {
+    const apiKey = aiConfig.apiKey.trim();
+    const primaryModel = resolveEffectiveModel('gemini', aiConfig.model);
+    const sendGemini = async (model: string) => {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+        model,
+      )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                { text: promptText },
+                { inlineData: { mimeType: mimeType || 'image/jpeg', data: base64Data } },
+              ],
+            },
+          ],
+          generationConfig: { temperature: 0.25, maxOutputTokens: 900 },
+        }),
+      });
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        return { ok: false, status: res.status, errText };
+      }
+      const data = (await res.json()) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      };
+      const text = data.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('').trim();
+      return { ok: true, status: res.status, text };
+    };
+
+    let res = await sendGemini(primaryModel);
+    let usedModel = primaryModel;
+    if (!res.ok && (res.status === 404 || res.status === 400) && primaryModel !== 'gemini-2.0-flash') {
+      res = await sendGemini('gemini-2.0-flash');
+      usedModel = 'gemini-2.0-flash';
+    }
+    if (!res.ok || !res.text) {
+      throw new Error(`Erro ao analisar imagem no Gemini (${res.status}): ${(res.errText ?? '').slice(0, 160)}`);
+    }
+    return { answer: res.text, origin: 'ai', providerLabel: `Gemini (${usedModel})` };
+  }
+
+  if (
+    aiConfig.provider === 'groq' ||
+    aiConfig.provider === 'openrouter' ||
+    aiConfig.provider === 'openai-compatible'
+  ) {
+    const isGroq = aiConfig.provider === 'groq';
+    const isOpenRouter = aiConfig.provider === 'openrouter';
+    const endpoint = isGroq
+      ? 'https://api.groq.com/openai/v1/chat/completions'
+      : isOpenRouter
+        ? 'https://openrouter.ai/api/v1/chat/completions'
+        : `${aiConfig.customEndpoint.trim().replace(/\/+$/, '')}/chat/completions`;
+
+    let visionModel = resolveEffectiveModel(aiConfig.provider, aiConfig.model);
+    if (isGroq && !/llama-4|vision|scout|maverick/i.test(visionModel)) {
+      visionModel = 'meta-llama/llama-4-scout-17b-16e-instruct';
+    }
+
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (aiConfig.apiKey.trim()) headers.Authorization = `Bearer ${aiConfig.apiKey.trim()}`;
+    if (isOpenRouter) {
+      headers['HTTP-Referer'] =
+        typeof window !== 'undefined' ? window.location.origin : 'https://balancereader.app';
+      headers['X-Title'] = 'BalanceReader';
+    }
+
+    const sendOpenAiVision = async (model: string) => {
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          model,
+          temperature: 0.25,
+          max_tokens: 900,
+          messages: [
+            {
+              role: 'user',
+              content: [
+                { type: 'text', text: promptText },
+                { type: 'image_url', image_url: { url: imageDataUrl } },
+              ],
+            },
+          ],
+        }),
+      });
+      if (!response.ok) {
+        const errText = await response.text().catch(() => '');
+        return { ok: false, status: response.status, errText };
+      }
+      const data = (await response.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      return { ok: true, status: response.status, text: data.choices?.[0]?.message?.content?.trim() };
+    };
+
+    let res = await sendOpenAiVision(visionModel);
+    let usedModel = visionModel;
+    if (!res.ok && isOpenRouter && visionModel !== 'google/gemma-3-27b-it:free') {
+      res = await sendOpenAiVision('google/gemma-3-27b-it:free');
+      usedModel = 'google/gemma-3-27b-it:free';
+    }
+    if (!res.ok || !res.text) {
+      throw new Error(
+        `Erro ao analisar imagem (${res.status}): ${(res.errText ?? '').slice(0, 160)}. Se este modelo não aceitar imagens, escolha Gemini ou Llama 4 Scout em Ajustes.`,
+      );
+    }
+
+    const labelPrefix = isGroq ? 'Groq' : isOpenRouter ? 'OpenRouter' : 'Endpoint IA';
+    return { answer: res.text, origin: 'ai', providerLabel: `${labelPrefix} (${usedModel})` };
+  }
+
+  throw new Error('Este provedor não suporta análise de imagens. Selecione Gemini, Groq ou OpenRouter em Ajustes → IA.');
+}
+
 export async function testAiConnection(settings: AppSettings): Promise<string> {
   if (!hasUsableCloudAi(settings.aiConfig)) {
     return 'Modo gratuito sem token ativo (usa busca local + dicionário + tradução de frase).';
