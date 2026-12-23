@@ -72,6 +72,11 @@ try {
   Save-ResizedPng -Image $srcImg -OutPath "$ProjectRoot\public\apple-touch-icon.png" -Width 180 -Height 180
   Save-ResizedPng -Image $srcImg -OutPath "$ProjectRoot\public\favicon.png" -Width 64 -Height 64
 
+  # Browser Extension exact-size PNG icons (Manifest V3)
+  foreach ($sz in @(16, 32, 48, 128)) {
+    Save-ResizedPng -Image $srcImg -OutPath "$ProjectRoot\public\ext-icons\icon-$sz.png" -Width $sz -Height $sz
+  }
+
   # Android Launcher icons
   $resRoot = "$ProjectRoot\android\app\src\main\res"
   $densities = @(

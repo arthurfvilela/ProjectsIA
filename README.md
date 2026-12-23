@@ -11,7 +11,7 @@ Cada experimento vive em uma pasta numerada e independente, com foco em entender
 | Pasta | Projeto | Stack | Status |
 | :--- | :--- | :--- | :--- |
 | `01-pulse-timer/` | **BalanceTimer v1.1.0** — Timer universal programável por blocos (treinos, luta, Pomodoro e rotinas customizadas) | React Native + Expo SDK 58 (TypeScript) | **v1.1.0 pronta (Etapas 1–7 + anel giratório + flags de segundo plano)** |
-| `02-balance-reader/` | **BalanceReader v2.0.0** — Leitor inteligente com PDF original clicável, memória da obra, chat contextual com IA, capítulos e Ctrl+F (Web PWA + Android) | React + TypeScript + Vite + PWA + Capacitor 7 | **v2.0.0 pronta (PDF v2, Chat IA, Capítulos, Auto-hide, Ícone próprio)** |
+| `02-balance-reader/` | **BalanceReader v2.3.0** — Leitor inteligente com **Web PWA + App Android + Extensão Chrome/Edge**, PDF original clicável, imagens + IA multimodal e chat contextual | React + TypeScript + Vite + PWA + Capacitor 7 + MV3 | **v2.3.0 pronta (3 alvos: Web, Android e Extensão)** |
 
 ---
 
