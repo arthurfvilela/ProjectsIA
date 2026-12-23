@@ -10,18 +10,25 @@ import {
   EyeOff,
   HelpCircle,
   Loader2,
+  RefreshCw,
   Sparkles,
   Trash2,
   Upload,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import {
+  getDefaultModelForProvider,
+  PROVIDER_MODELS,
+  resolveEffectiveModel,
+  type AiModelPreset,
+} from '../data/aiModels';
+import {
   ACCENT_PRESETS,
   INSPECTOR_ITEM_LABELS,
   SEARCH_ENGINES,
   SUPPORTED_LANGUAGES,
 } from '../data/languages';
-import { testAiConnection } from '../services/aiService';
+import { fetchAvailableModels, testAiConnection } from '../services/aiService';
 import type { AiProviderMode, BackupPayload, FontFamily, ReadingTheme } from '../types/models';
 
 const THEME_OPTIONS: Array<{ id: ReadingTheme; label: string; sampleBg: string }> = [
@@ -88,7 +95,7 @@ const AI_PROVIDER_CARDS: Array<{
       'Gere uma chave em "Create Key".',
       'Cole o código gerado abaixo.',
     ],
-    defaultModel: 'google/gemini-2.0-flash-exp:free',
+    defaultModel: 'openrouter/free',
   },
   {
     id: 'chrome-ai',
@@ -113,6 +120,9 @@ export function SettingsView() {
   const [dataStatus, setDataStatus] = useState<string | null>(null);
   const [showTokenHelp, setShowTokenHelp] = useState(false);
   const [showTokenValue, setShowTokenValue] = useState(false);
+  const [fetchedModels, setFetchedModels] = useState<Partial<Record<AiProviderMode, AiModelPreset[]>>>({});
+  const [loadingModels, setLoadingModels] = useState(false);
+  const [customModelMode, setCustomModelMode] = useState(false);
 
   const moveInspectorItem = (index: number, direction: -1 | 1) => {
     const targetIdx = index + direction;
@@ -135,16 +145,37 @@ export function SettingsView() {
   };
 
   const handleProviderChange = (provider: AiProviderMode) => {
-    const card = AI_PROVIDER_CARDS.find((c) => c.id === provider);
+    const nextDefault = getDefaultModelForProvider(provider);
     void updateSettings((prev) => ({
       ...prev,
       aiConfig: {
         ...prev.aiConfig,
         provider,
-        model: card?.defaultModel ?? prev.aiConfig.model,
+        model: nextDefault,
       },
     }));
+    setCustomModelMode(false);
     setAiStatus(null);
+  };
+
+  const handleRefreshModels = async () => {
+    setLoadingModels(true);
+    setAiStatus(null);
+    try {
+      const list = await fetchAvailableModels(settings.aiConfig);
+      setFetchedModels((prev) => ({ ...prev, [settings.aiConfig.provider]: list }));
+      setAiStatus({
+        kind: 'ok',
+        text: `${list.length} modelo(s) carregado(s) diretamente da sua conta.`,
+      });
+    } catch (err) {
+      setAiStatus({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Não foi possível buscar modelos.',
+      });
+    } finally {
+      setLoadingModels(false);
+    }
   };
 
   const handlePasteToken = async () => {
@@ -373,21 +404,83 @@ export function SettingsView() {
               </div>
 
               <div className="field-group">
-                <label className="field-label" htmlFor="ai-model">
-                  Modelo (opcional)
+                <label className="field-label" htmlFor="ai-model-select">
+                  Modelo de IA
                 </label>
-                <input
-                  id="ai-model"
-                  type="text"
-                  className="input"
-                  value={settings.aiConfig.model}
-                  onChange={(e) =>
-                    void updateSettings((prev) => ({
-                      ...prev,
-                      aiConfig: { ...prev.aiConfig, model: e.target.value },
-                    }))
-                  }
-                />
+                {(() => {
+                  const providerModels =
+                    fetchedModels[settings.aiConfig.provider] ??
+                    PROVIDER_MODELS[settings.aiConfig.provider] ??
+                    [];
+                  const effectiveModel = resolveEffectiveModel(
+                    settings.aiConfig.provider,
+                    settings.aiConfig.model,
+                  );
+                  const knownMatch = providerModels.find((m) => m.id === effectiveModel);
+                  const showCustomInput = customModelMode || !knownMatch;
+
+                  return (
+                    <>
+                      <div className="model-select-row">
+                        <select
+                          id="ai-model-select"
+                          className="select"
+                          value={showCustomInput ? '__custom__' : effectiveModel}
+                          onChange={(e) => {
+                            if (e.target.value === '__custom__') {
+                              setCustomModelMode(true);
+                            } else {
+                              setCustomModelMode(false);
+                              void updateSettings((prev) => ({
+                                ...prev,
+                                aiConfig: { ...prev.aiConfig, model: e.target.value },
+                              }));
+                            }
+                          }}
+                        >
+                          {providerModels.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.label}
+                              {m.badge ? ` — ${m.badge}` : ''}
+                            </option>
+                          ))}
+                          <option value="__custom__">Outro modelo (digitar manualmente)...</option>
+                        </select>
+
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={loadingModels}
+                          title="Buscar modelos liberados na sua conta"
+                          onClick={() => void handleRefreshModels()}
+                        >
+                          <RefreshCw size={14} className={loadingModels ? 'spin' : ''} />
+                          <span>Atualizar</span>
+                        </button>
+                      </div>
+
+                      {knownMatch && !showCustomInput && (
+                        <span className="model-desc-hint">{knownMatch.description}</span>
+                      )}
+
+                      {showCustomInput && (
+                        <input
+                          id="ai-model"
+                          type="text"
+                          className="input"
+                          placeholder="Ex.: gemini-2.5-flash"
+                          value={settings.aiConfig.model}
+                          onChange={(e) =>
+                            void updateSettings((prev) => ({
+                              ...prev,
+                              aiConfig: { ...prev.aiConfig, model: e.target.value },
+                            }))
+                          }
+                        />
+                      )}
+                    </>
+                  );
+                })()}
               </div>
             </div>
           )}

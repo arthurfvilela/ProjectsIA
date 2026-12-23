@@ -1,3 +1,8 @@
+import {
+  PROVIDER_MODELS,
+  resolveEffectiveModel,
+  type AiModelPreset,
+} from '../data/aiModels';
 import { getLanguageByCode } from '../data/languages';
 import {
   findEarlierMentions,
@@ -51,18 +56,19 @@ export function hasUsableCloudAi(aiConfig: AiConfig): boolean {
 }
 
 export function getAiProviderLabel(aiConfig: AiConfig): string {
+  const effectiveModel = resolveEffectiveModel(aiConfig.provider, aiConfig.model);
   switch (aiConfig.provider) {
     case 'gemini':
       return aiConfig.apiKey.trim()
-        ? `Gemini (${aiConfig.model || 'gemini-2.5-flash'})`
+        ? `Gemini (${effectiveModel})`
         : 'Gemini (sem token)';
     case 'groq':
       return aiConfig.apiKey.trim()
-        ? `Groq (${aiConfig.model || 'llama-3.3-70b-versatile'})`
+        ? `Groq (${effectiveModel})`
         : 'Groq (sem token)';
     case 'openrouter':
       return aiConfig.apiKey.trim()
-        ? `OpenRouter (${aiConfig.model || 'google/gemini-2.0-flash-exp:free'})`
+        ? `OpenRouter (${effectiveModel})`
         : 'OpenRouter (sem token)';
     case 'chrome-ai':
       return getChromeLanguageModel()
@@ -78,6 +84,154 @@ export function getAiProviderLabel(aiConfig: AiConfig): string {
   }
 }
 
+export async function fetchAvailableModels(aiConfig: AiConfig): Promise<AiModelPreset[]> {
+  if (aiConfig.provider === 'gemini') {
+    const apiKey = aiConfig.apiKey.trim();
+    if (!apiKey) {
+      throw new Error('Cole seu token do Google AI Studio primeiro para listar os modelos da conta.');
+    }
+    const response = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`,
+    );
+    if (!response.ok) {
+      throw new Error(`Não foi possível listar modelos Gemini (HTTP ${response.status}).`);
+    }
+    const data = (await response.json()) as {
+      models?: Array<{
+        name?: string;
+        displayName?: string;
+        description?: string;
+        supportedGenerationMethods?: string[];
+      }>;
+    };
+    const known = new Map(PROVIDER_MODELS.gemini.map((m) => [m.id, m]));
+    const results: AiModelPreset[] = [];
+    for (const m of data.models ?? []) {
+      if (!m.name || !m.supportedGenerationMethods?.includes('generateContent')) continue;
+      const id = m.name.replace(/^models\//, '');
+      if (!id.startsWith('gemini') && !id.startsWith('gemma')) continue;
+      const preset = known.get(id);
+      results.push(
+        preset ?? {
+          id,
+          label: m.displayName || id,
+          description: m.description?.slice(0, 120) || 'Disponível na sua conta Gemini.',
+        },
+      );
+    }
+    return results.length > 0 ? results : PROVIDER_MODELS.gemini;
+  }
+
+  if (aiConfig.provider === 'groq') {
+    const apiKey = aiConfig.apiKey.trim();
+    if (!apiKey) {
+      throw new Error('Cole seu token da Groq primeiro para listar os modelos da conta.');
+    }
+    const response = await fetch('https://api.groq.com/openai/v1/models', {
+      headers: { Authorization: `Bearer ${apiKey}` },
+    });
+    if (!response.ok) {
+      throw new Error(`Não foi possível listar modelos Groq (HTTP ${response.status}).`);
+    }
+    const data = (await response.json()) as {
+      data?: Array<{ id?: string; owned_by?: string }>;
+    };
+    const known = new Map(PROVIDER_MODELS.groq.map((m) => [m.id, m]));
+    const results: AiModelPreset[] = (data.data ?? [])
+      .filter((m) => m.id && !/whisper|tts|guard|embed|playai/i.test(m.id))
+      .map(
+        (m) =>
+          known.get(m.id!) ?? {
+            id: m.id!,
+            label: m.id!,
+            description: m.owned_by ? `Provedor: ${m.owned_by}` : 'Disponível na sua conta Groq.',
+          },
+      );
+    return results.length > 0 ? results : PROVIDER_MODELS.groq;
+  }
+
+  if (aiConfig.provider === 'openrouter') {
+    const response = await fetch('https://openrouter.ai/api/v1/models');
+    if (!response.ok) {
+      throw new Error(`Não foi possível listar modelos OpenRouter (HTTP ${response.status}).`);
+    }
+    const data = (await response.json()) as {
+      data?: Array<{ id?: string; name?: string; description?: string }>;
+    };
+    const freeModels: AiModelPreset[] = (data.data ?? [])
+      .filter((m) => m.id && (m.id === 'openrouter/free' || m.id.endsWith(':free')))
+      .slice(0, 35)
+      .map((m) => ({
+        id: m.id!,
+        label: m.name || m.id!,
+        badge: 'Grátis',
+        description: m.description?.slice(0, 120) || 'Modelo gratuito via OpenRouter.',
+      }));
+    const hasAuto = freeModels.some((m) => m.id === 'openrouter/free');
+    if (!hasAuto) {
+      freeModels.unshift(PROVIDER_MODELS.openrouter[0]);
+    }
+    return freeModels.length > 0 ? freeModels : PROVIDER_MODELS.openrouter;
+  }
+
+  if (aiConfig.provider === 'openai-compatible') {
+    const base = aiConfig.customEndpoint.trim().replace(/\/+$/, '');
+    if (!base) {
+      throw new Error('Informe a URL base do endpoint primeiro.');
+    }
+    const headers: Record<string, string> = {};
+    if (aiConfig.apiKey.trim()) headers.Authorization = `Bearer ${aiConfig.apiKey.trim()}`;
+    const response = await fetch(`${base}/models`, { headers });
+    if (!response.ok) {
+      throw new Error(`Não foi possível listar modelos no endpoint (HTTP ${response.status}).`);
+    }
+    const data = (await response.json()) as { data?: Array<{ id?: string }> };
+    const results = (data.data ?? [])
+      .filter((m) => m.id)
+      .map((m) => ({
+        id: m.id!,
+        label: m.id!,
+        description: 'Modelo disponível neste endpoint.',
+      }));
+    return results.length > 0 ? results : PROVIDER_MODELS['openai-compatible'];
+  }
+
+  return [];
+}
+
+async function requestGeminiModel(
+  model: string,
+  apiKey: string,
+  systemPrompt: string,
+  userPrompt: string,
+  maxTokens: number,
+): Promise<{ ok: boolean; status: number; text?: string; errText?: string }> {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: systemPrompt }] },
+      contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+      generationConfig: {
+        temperature: 0.25,
+        maxOutputTokens: maxTokens,
+      },
+    }),
+  });
+
+  if (!response.ok) {
+    const errText = await response.text().catch(() => '');
+    return { ok: false, status: response.status, errText };
+  }
+
+  const data = (await response.json()) as {
+    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+  };
+  const text = data.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('').trim();
+  return { ok: true, status: response.status, text };
+}
+
 async function callGenerativeText(
   systemPrompt: string,
   userPrompt: string,
@@ -89,35 +243,31 @@ async function callGenerativeText(
     if (!apiKey) {
       throw new Error('Informe seu token gratuito do Google AI Studio em Ajustes → IA.');
     }
-    const model = (aiConfig.model || 'gemini-2.5-flash').trim();
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const model = resolveEffectiveModel('gemini', aiConfig.model);
+    let result = await requestGeminiModel(model, apiKey, systemPrompt, userPrompt, maxTokens);
 
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: systemPrompt }] },
-        contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
-        generationConfig: {
-          temperature: 0.25,
-          maxOutputTokens: maxTokens,
-        },
-      }),
-    });
-
-    if (!response.ok) {
-      const errText = await response.text().catch(() => '');
-      throw new Error(`Erro na API Gemini (${response.status}): ${errText.slice(0, 180)}`);
+    // Friendly auto-fallback if the selected model is unavailable/deprecated on this account
+    if (
+      !result.ok &&
+      (result.status === 404 || (result.status === 400 && /model|not found|unsupported/i.test(result.errText ?? ''))) &&
+      model !== 'gemini-2.0-flash'
+    ) {
+      result = await requestGeminiModel('gemini-2.0-flash', apiKey, systemPrompt, userPrompt, maxTokens);
     }
 
-    const data = (await response.json()) as {
-      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-    };
-    const text = data.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('').trim();
-    if (!text) {
+    if (!result.ok) {
+      if (result.status === 404) {
+        throw new Error(
+          `O modelo "${model}" não está disponível para sua chave. Abra Ajustes → IA e escolha outro modelo na lista.`,
+        );
+      }
+      throw new Error(`Erro na API Gemini (${result.status}): ${(result.errText ?? '').slice(0, 180)}`);
+    }
+
+    if (!result.text) {
       throw new Error('A API Gemini retornou uma resposta vazia.');
     }
-    return text;
+    return result.text;
   }
 
   if (
@@ -151,14 +301,7 @@ async function callGenerativeText(
       headers['X-Title'] = 'BalanceReader';
     }
 
-    const model = (
-      aiConfig.model ||
-      (isGroq
-        ? 'llama-3.3-70b-versatile'
-        : isOpenRouter
-          ? 'google/gemini-2.0-flash-exp:free'
-          : 'default')
-    ).trim();
+    const model = resolveEffectiveModel(aiConfig.provider, aiConfig.model);
 
     const response = await fetch(endpoint, {
       method: 'POST',

@@ -156,11 +156,19 @@ export async function loadInitialData(): Promise<{
     await tx.done;
   }
 
-  const [documents, vocabulary, rawSettings] = await Promise.all([
+  const [documents, vocabulary, rawSettings, migratedDesktopSplit] = await Promise.all([
     db.getAll('documents'),
     db.getAll('vocabulary'),
     db.get('meta', 'settings'),
+    db.get('meta', 'migrated_v21_desktop_split'),
   ]);
+
+  let settings = mergeSettings(rawSettings as Partial<AppSettings> | undefined);
+  if (!migratedDesktopSplit) {
+    settings = { ...settings, desktopInspectorMode: 'split' };
+    await db.put('meta', settings, 'settings');
+    await db.put('meta', true, 'migrated_v21_desktop_split');
+  }
 
   documents.sort((a, b) => b.updatedAt - a.updatedAt);
   vocabulary.sort((a, b) => b.createdAt - a.createdAt);
@@ -168,7 +176,7 @@ export async function loadInitialData(): Promise<{
   return {
     documents,
     vocabulary,
-    settings: mergeSettings(rawSettings as Partial<AppSettings> | undefined),
+    settings,
   };
 }
 

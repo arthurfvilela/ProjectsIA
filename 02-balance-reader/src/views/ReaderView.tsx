@@ -67,6 +67,7 @@ export function ReaderView() {
   const [showChaptersDrawer, setShowChaptersDrawer] = useState(false);
   const [showQuickPrefs, setShowQuickPrefs] = useState(false);
   const [showChatDrawer, setShowChatDrawer] = useState(false);
+  const [desktopSidebarTab, setDesktopSidebarTab] = useState<'inspector' | 'chat'>('inspector');
   const [chatInitialPrompt, setChatInitialPrompt] = useState<string | null>(null);
 
   const [showSearchBar, setShowSearchBar] = useState(false);
@@ -91,6 +92,9 @@ export function ReaderView() {
   const currentParagraphRef = useRef(0);
   const inspectorMode = isMobile ? settings.mobileInspectorMode : settings.desktopInspectorMode;
   const isSplitMode = !isMobile && inspectorMode === 'split';
+  // On desktop Web, dock a clean side panel (no blur/backdrop) whenever a word or AI chat is open
+  const isDesktopSidebarOpen =
+    !isMobile && (showChatDrawer || (isSplitMode && selection !== null));
   const isIndexingThisDoc = Boolean(activeDocument && indexingDocIds.includes(activeDocument.id));
 
   const savedTermsSet = useMemo(() => {
@@ -121,6 +125,8 @@ export function ReaderView() {
     setSheetExpanded(false);
     setShowSearchBar(false);
     setSearchQuery('');
+    setShowChatDrawer(false);
+    setDesktopSidebarTab('inspector');
     setReturnParagraphIndex(null);
     setViewMode('text');
     setIsReaderChromeHidden(false);
@@ -319,6 +325,7 @@ export function ReaderView() {
         anchorId: `--active-word`,
       };
       setSelection(newSelection);
+      setDesktopSidebarTab('inspector');
       setSheetExpanded(false);
     },
     [activeDocument, setIsReaderChromeHidden],
@@ -344,6 +351,7 @@ export function ReaderView() {
         anchorId: '--active-word',
         fromPdfOriginal: true,
       });
+      setDesktopSidebarTab('inspector');
       setSheetExpanded(false);
     },
     [activeDocument, setIsReaderChromeHidden],
@@ -408,11 +416,17 @@ export function ReaderView() {
     }
   };
 
-  const handleAskInChat = useCallback((prompt: string) => {
-    setSelection(null);
-    setChatInitialPrompt(prompt);
-    setShowChatDrawer(true);
-  }, []);
+  const handleAskInChat = useCallback(
+    (prompt: string) => {
+      if (isMobile) {
+        setSelection(null);
+      }
+      setChatInitialPrompt(prompt);
+      setShowChatDrawer(true);
+      setDesktopSidebarTab('chat');
+    },
+    [isMobile],
+  );
 
   if (!activeDocument) {
     return (
@@ -528,9 +542,12 @@ export function ReaderView() {
 
           <button
             type="button"
-            className="btn btn-sm btn-chat-trigger"
+            className={`btn btn-sm btn-chat-trigger ${isDesktopSidebarOpen && desktopSidebarTab === 'chat' ? 'is-active' : ''}`}
             title="Perguntar à IA sobre este livro"
-            onClick={() => setShowChatDrawer(true)}
+            onClick={() => {
+              setShowChatDrawer(true);
+              setDesktopSidebarTab('chat');
+            }}
           >
             <Sparkles size={14} />
             <span className="desktop-only">Perguntar à IA</span>
@@ -631,7 +648,7 @@ export function ReaderView() {
         </div>
       )}
 
-      <div className={`reader-layout ${isSplitMode ? 'is-split' : ''}`}>
+      <div className={`reader-layout ${isDesktopSidebarOpen ? 'is-split' : ''}`}>
         {viewMode === 'pdf' && activeDocument.hasOriginalPdf ? (
           <PdfOriginalViewer doc={activeDocument} onSelectWord={handlePdfWordClick} />
         ) : (
@@ -731,36 +748,92 @@ export function ReaderView() {
           </div>
         )}
 
-        {isSplitMode && (
-          <aside className="split-panel" aria-label="Painel de tradução e contexto">
-            {inspectorNode ?? (
-              <div className="empty-state" style={{ padding: '28px 16px' }}>
-                <Sparkles size={24} style={{ color: 'var(--accent)' }} />
-                <h3 style={{ fontSize: '1rem' }}>Tela dividida ativa</h3>
-                <p style={{ margin: 0, fontSize: '0.86rem' }}>
-                  Clique em qualquer palavra ou use "Perguntar à IA" para explorar o texto sem cobrir a leitura.
-                </p>
+        {isDesktopSidebarOpen && (
+          <aside className="split-panel" aria-label="Painel lateral de contexto e chat com IA">
+            <div className="sidebar-tabs-bar">
+              <div className="sidebar-tabs-group" role="tablist" aria-label="Abas do painel lateral">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={desktopSidebarTab === 'inspector'}
+                  className={`sidebar-tab-btn ${desktopSidebarTab === 'inspector' ? 'is-active' : ''}`}
+                  onClick={() => setDesktopSidebarTab('inspector')}
+                >
+                  Palavra
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={desktopSidebarTab === 'chat'}
+                  className={`sidebar-tab-btn ${desktopSidebarTab === 'chat' ? 'is-active' : ''}`}
+                  onClick={() => {
+                    setShowChatDrawer(true);
+                    setDesktopSidebarTab('chat');
+                  }}
+                >
+                  <Sparkles size={13} /> Chat IA
+                </button>
               </div>
-            )}
+              <button
+                type="button"
+                className="btn-icon"
+                title="Fechar barra lateral"
+                aria-label="Fechar barra lateral"
+                onClick={() => {
+                  setSelection(null);
+                  setShowChatDrawer(false);
+                }}
+              >
+                <X size={17} />
+              </button>
+            </div>
 
-            {sessionHistory.length > 0 && (
-              <div>
-                <div className="field-hint" style={{ marginBottom: 6 }}>
-                  Consultadas nesta sessão
-                </div>
-                <div className="split-history-chips">
-                  {sessionHistory.map((item, idx) => (
-                    <button
-                      key={`${item.selection.term}-${idx}`}
-                      type="button"
-                      className="history-chip"
-                      onClick={() => setSelection(item.selection)}
-                    >
-                      {item.selection.term}
-                      {item.translation ? ` → ${item.translation}` : ''}
-                    </button>
-                  ))}
-                </div>
+            {desktopSidebarTab === 'chat' ? (
+              <DocumentChatDrawer
+                doc={activeDocument}
+                isOpen={true}
+                variant="embedded"
+                currentParagraphIndex={currentParagraphRef.current}
+                initialPrompt={chatInitialPrompt}
+                onConsumeInitialPrompt={() => setChatInitialPrompt(null)}
+                onJumpToParagraph={(pIdx) => jumpToParagraph(pIdx, true)}
+                onClose={() => setShowChatDrawer(false)}
+              />
+            ) : (
+              <div className="sidebar-inspector-scroll">
+                {inspectorNode ?? (
+                  <div className="empty-state" style={{ padding: '28px 16px' }}>
+                    <Sparkles size={24} style={{ color: 'var(--accent)' }} />
+                    <h3 style={{ fontSize: '1rem' }}>Nenhuma palavra selecionada</h3>
+                    <p style={{ margin: 0, fontSize: '0.86rem' }}>
+                      Clique em qualquer palavra ao lado para ver a definição e o contexto aqui sem cobrir o texto.
+                    </p>
+                  </div>
+                )}
+
+                {sessionHistory.length > 0 && (
+                  <div style={{ marginTop: 12 }}>
+                    <div className="field-hint" style={{ marginBottom: 6 }}>
+                      Consultadas nesta sessão
+                    </div>
+                    <div className="split-history-chips">
+                      {sessionHistory.map((item, idx) => (
+                        <button
+                          key={`${item.selection.term}-${idx}`}
+                          type="button"
+                          className="history-chip"
+                          onClick={() => {
+                            setSelection(item.selection);
+                            setDesktopSidebarTab('inspector');
+                          }}
+                        >
+                          {item.selection.term}
+                          {item.translation ? ` → ${item.translation}` : ''}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
             )}
           </aside>
@@ -1131,16 +1204,19 @@ export function ReaderView() {
         </div>
       )}
 
-      {/* Integrated Document Chat Drawer */}
-      <DocumentChatDrawer
-        doc={activeDocument}
-        isOpen={showChatDrawer}
-        currentParagraphIndex={currentParagraphRef.current}
-        initialPrompt={chatInitialPrompt}
-        onConsumeInitialPrompt={() => setChatInitialPrompt(null)}
-        onJumpToParagraph={(pIdx) => jumpToParagraph(pIdx, true)}
-        onClose={() => setShowChatDrawer(false)}
-      />
+      {/* Integrated Document Chat Drawer (Mobile overlay only; Desktop uses docked sidebar above) */}
+      {isMobile && (
+        <DocumentChatDrawer
+          doc={activeDocument}
+          isOpen={showChatDrawer}
+          variant="overlay"
+          currentParagraphIndex={currentParagraphRef.current}
+          initialPrompt={chatInitialPrompt}
+          onConsumeInitialPrompt={() => setChatInitialPrompt(null)}
+          onJumpToParagraph={(pIdx) => jumpToParagraph(pIdx, true)}
+          onClose={() => setShowChatDrawer(false)}
+        />
+      )}
     </div>
   );
 }

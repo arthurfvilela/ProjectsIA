@@ -19,7 +19,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   lineHeight: 1.75,
   maxReadingWidth: 740,
   searchEngine: 'google',
-  desktopInspectorMode: 'floating',
+  desktopInspectorMode: 'split',
   mobileInspectorMode: 'bottom-sheet',
   inspectorSections: DEFAULT_INSPECTOR_ORDER.map((key) => ({ key, enabled: true })),
   autoLoadContextAi: true,

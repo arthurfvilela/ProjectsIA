@@ -1,8 +1,10 @@
-# BalanceReader v2.0.0
+# BalanceReader v2.1.0
 
 Leitor inteligente para **Web (PWA)** e **Android (Capacitor)** focado em leitura de livros, artigos técnicos, poesia e textos em idiomas estrangeiros.
 
-### Principais recursos (v2.0.0)
+### Principais recursos (v2.1.0)
+- **Seletor Intuitivo de Modelos IA:** catálogo pronto com badges (`Recomendado`, `Maior cota grátis`, `Estável`, `Ultrarrápido`) para **Gemini**, **Groq**, **OpenRouter** e **Ollama**, botão **Atualizar** para puxar os modelos liberados na sua conta, proteção contra modelo vazio/trocado entre provedores e auto-fallback se um modelo estiver indisponível.
+- **Barra Lateral Acoplada no Desktop (Web) sem blur:** clicar numa palavra ou em **Perguntar à IA** abre uma barra lateral limpa ao lado do texto (com abas `Palavra` | `Chat IA`), sem escurecer nem borrar a leitura. Clicar em citações `§N` rola o texto à esquerda mantendo o chat aberto.
 - **PDF Inteligente + Modo Original Fiel:** parser v2 com detecção automática de 2 colunas, remoção de cabeçalhos/rodapés repetitivos, reconstrução de parágrafos e **alternância instantânea para o PDF original** (com palavras clicáveis sobre a página real).
 - **Explicação Real no Contexto (sem "mesmo idioma"):** em textos no mesmo idioma, a explicação didática de jargões e termos técnicos sobe automaticamente para o topo.
 - **Memória da Obra (Personagens, Poesia e Referências Anteriores):** ao enviar um arquivo com token de IA configurado, o app lê automaticamente a obra e mapeia personagens, entidades e termos-chave. Ao clicar num nome ou palavra, mostra **aparições anteriores sem spoilers**.
