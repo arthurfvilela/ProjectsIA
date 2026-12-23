@@ -1,0 +1,10 @@
+{
+  "name": "live-timer-notification",
+  "version": "1.0.0",
+  "description": "Notificação nativa Android com contagem regressiva ao vivo (Chronometer CountDown) para o PulseTimer.",
+  "main": "src/index.ts",
+  "types": "src/index.ts",
+  "expo": {
+    "platforms": ["android"]
+  }
+}

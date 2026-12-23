@@ -43,7 +43,7 @@ Cada experimento vive em uma pasta numerada e independente, com foco em entender
 - `App.tsx` — raiz do app (`SafeAreaProvider`, `AppProvider`, `NavigationContainer` e `StatusBar` reativa ao tema).
 - `scripts/generate-sounds.mjs` — gerador dos 7 sons sintéticos `.wav` (zero dependências externas).
 - `app.json` & `eas.json` — identidade Android (`com.artvi.pulsetimer`), ícone customizado e receita para gerar o `.apk` na nuvem da Expo (`preview`).
-- `assets/icon.png` & `assets/android-icon-foreground.png` — ícone oficial **BalanceTimer** `1024×1024` (cronômetro compacto com botão superior em destaque, botão lateral 2h, anel esmeralda e **ampulheta** minimalista com areia verde sobre `#0B0E14`).
+- `assets/icon.png` & `assets/android-icon-foreground.png` — ícone oficial **BalanceTimer** `1024×1024` (cronômetro compacto com botão superior em destaque, botão lateral 2h, anel esmeralda e **ampulheta inclinada ~30°** com areia verde sobre `#0B0E14`).
 - `assets/sounds/` — `beep_short.wav`, `beep_go.wav`, `whistle.wav`, `boxing_bell.wav`, `gong.wav`, `soft_chime.wav`, `finish_fanfare.wav`.
 - `src/types/models.ts` — modelos TypeScript (`Routine`, `RoutineBlock`, `TimelineStep`, `SoundAsset`, `AppSettings`, `BackupPayload`).
 - `src/data/defaultRoutines.ts` — configurações padrão + 4 rotinas prontas (*Teste Rápido Demo*, *HIIT 4×5*, *Boxe 6 Rounds*, *Pomodoro Clássico*).
@@ -56,6 +56,7 @@ Cada experimento vive em uma pasta numerada e independente, com foco em entender
 - `src/context/AppContext.tsx` — estado global hidratado e sincronizado com o armazenamento offline.
 - `src/theme/colors.ts` & `src/theme/themeResolver.ts` — paletas escura/clara, cores por fase e cálculo de contraste automático.
 - `src/components/CircularTimerRing.tsx` — anel circular animado em SVG (`react-native-svg`) com ponteiro luminoso girando no sentido horário.
+- `src/components/DurationInput.tsx` — inputs reutilizáveis de **Minutos + Segundos** e numéricos que permitem limpar o campo livremente durante a digitação.
 - `src/navigation/RootTabs.tsx` — navegador raiz combinando `MainTabs` (4 abas) + `Editor` em pilha nativa (`native-stack`).
 - `src/screens/` — `RoutinesScreen.tsx`, `TimerScreen.tsx`, `HistoryScreen.tsx`, `EditorScreen.tsx`, `SettingsScreen.tsx`.
 

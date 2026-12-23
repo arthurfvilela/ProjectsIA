@@ -1,0 +1,57 @@
+{
+  "expo": {
+    "name": "BalanceTimer",
+    "slug": "pulse-timer",
+    "version": "1.1.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "dark",
+    "ios": {
+      "supportsTablet": true
+    },
+    "android": {
+      "package": "com.artvi.pulsetimer",
+      "adaptiveIcon": {
+        "backgroundColor": "#0B0E14",
+        "foregroundImage": "./assets/android-icon-foreground.png"
+      },
+      "predictiveBackGestureEnabled": false,
+      "permissions": [
+        "android.permission.RECORD_AUDIO",
+        "android.permission.MODIFY_AUDIO_SETTINGS",
+        "android.permission.FOREGROUND_SERVICE",
+        "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK",
+        "android.permission.POST_NOTIFICATIONS",
+        "android.permission.VIBRATE"
+      ]
+    },
+    "web": {
+      "favicon": "./assets/favicon.png"
+    },
+    "plugins": [
+      "expo-audio",
+      "expo-sharing",
+      [
+        "expo-notifications",
+        {
+          "icon": "./assets/icon.png",
+          "color": "#22C55E",
+          "sounds": [
+            "./assets/sounds/beep_short.wav",
+            "./assets/sounds/beep_go.wav",
+            "./assets/sounds/whistle.wav",
+            "./assets/sounds/boxing_bell.wav",
+            "./assets/sounds/gong.wav",
+            "./assets/sounds/soft_chime.wav",
+            "./assets/sounds/finish_fanfare.wav"
+          ]
+        }
+      ]
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "4c44d9fd-e52a-40f7-82b5-128b2f78bb52"
+      }
+    }
+  }
+}
