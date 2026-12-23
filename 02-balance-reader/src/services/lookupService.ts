@@ -96,6 +96,76 @@ function stripHtml(html: string): string {
   return html.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
+async function fetchWiktionaryByTitle(
+  wikiLang: string,
+  title: string,
+  sourceLanguage: string,
+): Promise<DictionaryResult | null> {
+  try {
+    const response = await fetchWithTimeout(
+      `https://${wikiLang}.wiktionary.org/api/rest_v1/page/definition/${encodeURIComponent(title)}`,
+      6500,
+    );
+    if (response.ok) {
+      const data = (await response.json()) as Record<
+        string,
+        Array<{
+          partOfSpeech?: string;
+          definitions?: Array<{ definition?: string; examples?: string[] }>;
+        }>
+      >;
+      const sections = data[sourceLanguage] ?? Object.values(data)[0] ?? [];
+      const definitions: DictionaryDefinition[] = [];
+
+      for (const section of sections) {
+        for (const item of section.definitions ?? []) {
+          const cleanDef = item.definition ? stripHtml(item.definition) : '';
+          if (cleanDef) {
+            definitions.push({
+              partOfSpeech: section.partOfSpeech ?? 'termo',
+              definition: cleanDef,
+              example: item.examples?.[0] ? stripHtml(item.examples[0]) : undefined,
+            });
+          }
+          if (definitions.length >= 3) break;
+        }
+        if (definitions.length >= 3) break;
+      }
+
+      if (definitions.length > 0) {
+        return {
+          word: title,
+          definitions,
+          source: `Wiktionary (${wikiLang.toUpperCase()})`,
+        };
+      }
+    }
+  } catch {
+    // Fall through to summary
+  }
+
+  try {
+    const response = await fetchWithTimeout(
+      `https://${wikiLang}.wiktionary.org/api/rest_v1/page/summary/${encodeURIComponent(title)}`,
+      5500,
+    );
+    if (response.ok) {
+      const data = (await response.json()) as { title?: string; extract?: string };
+      if (data.extract) {
+        return {
+          word: data.title ?? title,
+          definitions: [{ partOfSpeech: 'verbete', definition: data.extract }],
+          source: `Wiktionary (${wikiLang.toUpperCase()})`,
+        };
+      }
+    }
+  } catch {
+    // Ignore
+  }
+
+  return null;
+}
+
 export async function fetchDictionaryDefinition(
   term: string,
   sourceLanguage: string,
@@ -151,74 +221,31 @@ export async function fetchDictionaryDefinition(
     }
   }
 
-  // 2) Wiktionary REST API (multi-language)
+  // 2) Wiktionary REST API exact lookup
   const wikiLang = getLanguageByCode(sourceLanguage).wikiSubdomain;
+  const exact = await fetchWiktionaryByTitle(wikiLang, normalized, sourceLanguage);
+  if (exact) return exact;
+
+  // 3) Wiktionary MediaWiki search fallback (handles inflections, plurals & technical terms)
   try {
-    const response = await fetchWithTimeout(
-      `https://${wikiLang}.wiktionary.org/api/rest_v1/page/definition/${encodeURIComponent(normalized)}`,
-      6500,
+    const searchRes = await fetchWithTimeout(
+      `https://${wikiLang}.wiktionary.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
+        normalized,
+      )}&srlimit=3&format=json&origin=*`,
+      6000,
     );
-    if (response.ok) {
-      const data = (await response.json()) as Record<
-        string,
-        Array<{
-          partOfSpeech?: string;
-          definitions?: Array<{ definition?: string; examples?: string[] }>;
-        }>
-      >;
-      const sections = data[sourceLanguage] ?? Object.values(data)[0] ?? [];
-      const definitions: DictionaryDefinition[] = [];
-
-      for (const section of sections) {
-        for (const item of section.definitions ?? []) {
-          const cleanDef = item.definition ? stripHtml(item.definition) : '';
-          if (cleanDef) {
-            definitions.push({
-              partOfSpeech: section.partOfSpeech ?? 'termo',
-              definition: cleanDef,
-              example: item.examples?.[0] ? stripHtml(item.examples[0]) : undefined,
-            });
-          }
-          if (definitions.length >= 3) break;
-        }
-        if (definitions.length >= 3) break;
-      }
-
-      if (definitions.length > 0) {
-        return {
-          word: normalized,
-          definitions,
-          source: `Wiktionary (${wikiLang.toUpperCase()})`,
-        };
+    if (searchRes.ok) {
+      const searchData = (await searchRes.json()) as {
+        query?: { search?: Array<{ title?: string }> };
+      };
+      for (const hit of searchData.query?.search ?? []) {
+        if (!hit.title) continue;
+        const resolved = await fetchWiktionaryByTitle(wikiLang, hit.title, sourceLanguage);
+        if (resolved) return resolved;
       }
     }
   } catch {
-    // Try Wiktionary summary fallback below
-  }
-
-  // 3) Wiktionary summary fallback
-  try {
-    const response = await fetchWithTimeout(
-      `https://${wikiLang}.wiktionary.org/api/rest_v1/page/summary/${encodeURIComponent(normalized)}`,
-      5500,
-    );
-    if (response.ok) {
-      const data = (await response.json()) as { title?: string; extract?: string };
-      if (data.extract) {
-        return {
-          word: data.title ?? normalized,
-          definitions: [
-            {
-              partOfSpeech: 'verbete',
-              definition: data.extract,
-            },
-          ],
-          source: `Wiktionary (${wikiLang.toUpperCase()})`,
-        };
-      }
-    }
-  } catch {
-    // Return null gracefully
+    // Graceful null
   }
 
   return null;

@@ -17,6 +17,7 @@ export function LibraryView() {
   const {
     documents,
     settings,
+    indexingDocIds,
     openDocument,
     importFile,
     createPastedDocument,
@@ -191,8 +192,16 @@ export function LibraryView() {
                 <div className="doc-card-top">
                   <span className="format-badge">{doc.format}</span>
                   <span className="ai-badge">
-                    <Sparkles size={11} />
-                    {doc.contextProfile?.generatedBy === 'ai' ? 'Contexto IA' : 'Perfil local'}
+                    {indexingDocIds.includes(doc.id) ? (
+                      <>
+                        <Loader2 size={11} className="spin" /> IA lendo...
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles size={11} />
+                        {doc.contextProfile?.generatedBy === 'ai' ? 'Contexto IA' : 'Perfil local'}
+                      </>
+                    )}
                   </span>
                 </div>
 

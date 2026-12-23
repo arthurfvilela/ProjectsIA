@@ -10,7 +10,8 @@ const NAV_ITEMS: Array<{ id: ActiveTab; label: string; icon: typeof Library }> =
 ];
 
 export function NavShell() {
-  const { activeTab, setActiveTab, documents, vocabulary } = useApp();
+  const { activeTab, setActiveTab, documents, vocabulary, isReaderChromeHidden } = useApp();
+  const chromeHidden = activeTab === 'reader' && isReaderChromeHidden;
 
   const getCount = (id: ActiveTab): number | null => {
     if (id === 'library') return documents.length;
@@ -20,11 +21,9 @@ export function NavShell() {
 
   return (
     <>
-      <header className="top-nav">
+      <header className={`top-nav ${chromeHidden ? 'is-chrome-hidden' : ''}`}>
         <button type="button" className="brand-mark" onClick={() => setActiveTab('library')}>
-          <span className="brand-badge" aria-hidden="true">
-            <BookOpen size={17} />
-          </span>
+          <img src="/icon-192.png" alt="" className="brand-icon-img" aria-hidden="true" />
           <span>BalanceReader</span>
         </button>
 
@@ -49,7 +48,10 @@ export function NavShell() {
         </nav>
       </header>
 
-      <nav className="bottom-nav" aria-label="Navegação mobile">
+      <nav
+        className={`bottom-nav ${chromeHidden ? 'is-chrome-hidden' : ''}`}
+        aria-label="Navegação mobile"
+      >
         {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
           const active = activeTab === id;
           return (

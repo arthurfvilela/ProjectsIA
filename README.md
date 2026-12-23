@@ -11,7 +11,7 @@ Cada experimento vive em uma pasta numerada e independente, com foco em entender
 | Pasta | Projeto | Stack | Status |
 | :--- | :--- | :--- | :--- |
 | `01-pulse-timer/` | **BalanceTimer v1.1.0** — Timer universal programável por blocos (treinos, luta, Pomodoro e rotinas customizadas) | React Native + Expo SDK 58 (TypeScript) | **v1.1.0 pronta (Etapas 1–7 + anel giratório + flags de segundo plano)** |
-| `02-balance-reader/` | **BalanceReader v1.0.0** — Leitor inteligente com tradução instantânea e definição por contexto via IA (Web PWA + Android) | React + TypeScript + Vite + PWA + Capacitor 7 | **v1.0.0 pronta (Biblioteca offline, PDF/EPUB/TXT/MD, Inspetor configurável, IA gratuita)** |
+| `02-balance-reader/` | **BalanceReader v2.0.0** — Leitor inteligente com PDF original clicável, memória da obra, chat contextual com IA, capítulos e Ctrl+F (Web PWA + Android) | React + TypeScript + Vite + PWA + Capacitor 7 | **v2.0.0 pronta (PDF v2, Chat IA, Capítulos, Auto-hide, Ícone próprio)** |
 
 ---
 
@@ -71,13 +71,13 @@ Cada experimento vive em uma pasta numerada e independente, com foco em entender
 4. **Idiomas em 2 Níveis:** idioma materno padrão global + sobrescrita individual por arquivo (incluindo modo *mesmo idioma* para textos técnicos/complexos).
 5. **IA Contextual em 2 Camadas (Gratuita):** perfil de contexto do documento + envio apenas do trecho local ao clicar na palavra, com cache permanente. Suporta modo gratuito sem chave, Gemini (chave grátis), Groq (chave grátis), Chrome AI local e endpoint customizado.
 
-### Roadmap v1.0.0
-- [x] **Etapa 1 — Setup Universal, PWA & Capacitor:** Vite + React + TypeScript + `vite-plugin-pwa` + `capacitor.config.ts`.
-- [x] **Etapa 2 — Modelos, Demos & IndexedDB:** 3 textos de demonstração (EN, ES e PT técnico), storage offline e backup JSON.
-- [x] **Etapa 3 — Parsers & Tokenização:** suporte a `.txt`, `.md`, `.epub`, `.pdf`, texto colado, detecção heurística de idioma e expansão de expressões (`← / →`).
-- [x] **Etapa 4 — Camada Instantânea & IA:** tradução rápida (Chrome Translator / MyMemory), dicionário (Free Dictionary / Wiktionary), Wikipédia, TTS e IA contextual.
-- [x] **Etapa 5 — Interface & Temas:** Biblioteca, Leitor, Vocabulário (com exportação Anki `.tsv`) e Ajustes (Sistema, Claro, Sépia, Escuro, AMOLED).
-- [x] **Etapa 6 — Integração Android & Verificação:** build de produção, plataforma Android via Capacitor e teste local.
+### Roadmap v2.0.0
+- [x] **Etapa 1 — Setup Universal, PWA & Capacitor:** Vite + React + TypeScript + `vite-plugin-pwa` + `capacitor.config.ts` + workflow GitHub Actions `.apk`.
+- [x] **Etapa 2 — Modelos, Demos & IndexedDB v2:** 3 textos de demonstração (EN, ES e PT técnico), storage offline de blobs PDF, chats e backup JSON.
+- [x] **Etapa 3 — PDF v2 & Índice Contextual:** 2 colunas, limpeza de cabeçalhos/rodapés, PDF original clicável, capítulos reais, busca `Ctrl+F` e menções anteriores sem spoilers.
+- [x] **Etapa 4 — Camada Instantânea, IA Profunda & Chat:** explicação adaptada (personagem / jargão / poesia / idioma), leitura automática no upload, chat contextual com citações e onboarding de token para leigos.
+- [x] **Etapa 5 — Leitura Imersiva & Ícone Oficial:** auto-hide de cabeçalho/rodapé ao rolar no celular, barra de progresso fina, ícones PWA/Android e splash screens personalizados.
+- [x] **Etapa 6 — Integração Android & Verificação:** build de produção, sincronização Capacitor e smoke test.
 
 ### Mapa de Arquivos (`02-balance-reader/`)
 - `capacitor.config.ts` & `vite.config.ts` — configuração PWA + Capacitor (`com.artvi.balancereader`).

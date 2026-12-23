@@ -4,6 +4,7 @@ import { SAMPLE_DOCUMENTS } from '../data/sampleDocuments';
 import type {
   AppSettings,
   BackupPayload,
+  DocumentChatHistory,
   ReaderDocument,
   ReadingTheme,
   VocabularyEntry,
@@ -11,10 +12,16 @@ import type {
 } from '../types/models';
 
 const DB_NAME = 'balance-reader-db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 
 const LS_COLOR_SCHEME = 'br-color-scheme';
 const LS_READING_THEME = 'br-reading-theme';
+
+export interface StoredFileBlob {
+  documentId: string;
+  mimeType: string;
+  buffer: ArrayBuffer;
+}
 
 interface BalanceReaderDB extends DBSchema {
   documents: {
@@ -28,6 +35,14 @@ interface BalanceReaderDB extends DBSchema {
   lookupCache: {
     key: string;
     value: WordLookupCacheEntry;
+  };
+  fileBlobs: {
+    key: string;
+    value: StoredFileBlob;
+  };
+  documentChats: {
+    key: string;
+    value: DocumentChatHistory;
   };
   meta: {
     key: string;
@@ -49,6 +64,12 @@ function getDb(): Promise<IDBPDatabase<BalanceReaderDB>> {
         }
         if (!db.objectStoreNames.contains('lookupCache')) {
           db.createObjectStore('lookupCache', { keyPath: 'cacheKey' });
+        }
+        if (!db.objectStoreNames.contains('fileBlobs')) {
+          db.createObjectStore('fileBlobs', { keyPath: 'documentId' });
+        }
+        if (!db.objectStoreNames.contains('documentChats')) {
+          db.createObjectStore('documentChats', { keyPath: 'documentId' });
         }
         if (!db.objectStoreNames.contains('meta')) {
           db.createObjectStore('meta');
@@ -164,7 +185,41 @@ export async function saveDocument(doc: ReaderDocument): Promise<void> {
 
 export async function deleteDocumentById(id: string): Promise<void> {
   const db = await getDb();
-  await db.delete('documents', id);
+  const tx = db.transaction(['documents', 'fileBlobs', 'documentChats'], 'readwrite');
+  await tx.objectStore('documents').delete(id);
+  await tx.objectStore('fileBlobs').delete(id);
+  await tx.objectStore('documentChats').delete(id);
+  await tx.done;
+}
+
+export async function saveFileBlob(blob: StoredFileBlob): Promise<void> {
+  const db = await getDb();
+  await db.put('fileBlobs', blob);
+}
+
+export async function getFileBlob(documentId: string): Promise<StoredFileBlob | undefined> {
+  const db = await getDb();
+  return db.get('fileBlobs', documentId);
+}
+
+export async function deleteFileBlob(documentId: string): Promise<void> {
+  const db = await getDb();
+  await db.delete('fileBlobs', documentId);
+}
+
+export async function getDocumentChat(documentId: string): Promise<DocumentChatHistory | undefined> {
+  const db = await getDb();
+  return db.get('documentChats', documentId);
+}
+
+export async function saveDocumentChat(history: DocumentChatHistory): Promise<void> {
+  const db = await getDb();
+  await db.put('documentChats', history);
+}
+
+export async function clearDocumentChat(documentId: string): Promise<void> {
+  const db = await getDb();
+  await db.delete('documentChats', documentId);
 }
 
 export async function saveVocabularyEntry(entry: VocabularyEntry): Promise<void> {

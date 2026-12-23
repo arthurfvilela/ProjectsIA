@@ -4,21 +4,29 @@ import {
   ChevronDown,
   ChevronUp,
   Columns2,
+  FileText,
+  List,
   Loader2,
   MessageSquareText,
+  Search,
   Sparkles,
+  Type,
+  Undo2,
   X,
 } from 'lucide-react';
+import { DocumentChatDrawer } from '../components/DocumentChatDrawer';
+import { PdfOriginalViewer } from '../components/PdfOriginalViewer';
 import { WordInspectorContent } from '../components/WordInspectorContent';
 import { useApp } from '../context/AppContext';
 import { getLanguageByCode, SUPPORTED_LANGUAGES } from '../data/languages';
+import { normalizeText, searchInDocument } from '../engine/contextIndex';
 import {
   buildPhraseFromRange,
   extractSentenceForWord,
   getWordsFromParagraph,
   tokenizeParagraph,
 } from '../engine/textProcessor';
-import type { WordLookupResult, WordSelection } from '../types/models';
+import type { FontFamily, ReadingTheme, WordLookupResult, WordSelection } from '../types/models';
 
 const SUPPORTS_ANCHOR_POSITIONING =
   typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('position-area: block-end');
@@ -40,6 +48,9 @@ export function ReaderView() {
     activeDocument,
     settings,
     vocabulary,
+    indexingDocIds,
+    isReaderChromeHidden,
+    setIsReaderChromeHidden,
     setActiveTab,
     updateDocumentTargetLanguage,
     updateDocumentSourceLanguage,
@@ -51,17 +62,36 @@ export function ReaderView() {
   const isMobile = useIsMobile(820);
   const [selection, setSelection] = useState<WordSelection | null>(null);
   const [sheetExpanded, setSheetExpanded] = useState(false);
+
   const [showContextModal, setShowContextModal] = useState(false);
+  const [showChaptersDrawer, setShowChaptersDrawer] = useState(false);
+  const [showQuickPrefs, setShowQuickPrefs] = useState(false);
+  const [showChatDrawer, setShowChatDrawer] = useState(false);
+  const [chatInitialPrompt, setChatInitialPrompt] = useState<string | null>(null);
+
+  const [showSearchBar, setShowSearchBar] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [activeMatchIdx, setActiveMatchIdx] = useState(0);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [viewMode, setViewMode] = useState<'text' | 'pdf'>('text');
+  const [returnParagraphIndex, setReturnParagraphIndex] = useState<number | null>(null);
+
   const [isAnalyzingContext, setIsAnalyzingContext] = useState(false);
   const [analyzeError, setAnalyzeError] = useState<string | null>(null);
-  const [sessionHistory, setSessionHistory] = useState<Array<{ selection: WordSelection; translation: string | null }>>([]);
+  const [sessionHistory, setSessionHistory] = useState<
+    Array<{ selection: WordSelection; translation: string | null }>
+  >([]);
 
   const paragraphRefs = useRef<Array<HTMLElement | null>>([]);
   const floatingRef = useRef<HTMLDivElement | null>(null);
   const [fallbackPos, setFallbackPos] = useState<{ top: number; left: number }>({ top: 120, left: 24 });
 
+  const lastScrollYRef = useRef(0);
+  const currentParagraphRef = useRef(0);
   const inspectorMode = isMobile ? settings.mobileInspectorMode : settings.desktopInspectorMode;
   const isSplitMode = !isMobile && inspectorMode === 'split';
+  const isIndexingThisDoc = Boolean(activeDocument && indexingDocIds.includes(activeDocument.id));
 
   const savedTermsSet = useMemo(() => {
     if (!activeDocument) return new Set<string>();
@@ -72,26 +102,45 @@ export function ReaderView() {
     );
   }, [vocabulary, activeDocument]);
 
-  // Clear selection when switching document
+  const searchResults = useMemo(() => {
+    if (!activeDocument || !searchQuery.trim()) return [];
+    return searchInDocument(activeDocument, searchQuery);
+  }, [activeDocument, searchQuery]);
+
+  const searchMatchParagraphSet = useMemo(
+    () => new Set(searchResults.map((r) => r.paragraphIndex)),
+    [searchResults],
+  );
+
+  const normSearchQuery = useMemo(() => normalizeText(searchQuery), [searchQuery]);
+
+  // Reset transient UI when switching document
   useEffect(() => {
     setSelection(null);
     setSessionHistory([]);
     setSheetExpanded(false);
-  }, [activeDocument?.id]);
+    setShowSearchBar(false);
+    setSearchQuery('');
+    setReturnParagraphIndex(null);
+    setViewMode('text');
+    setIsReaderChromeHidden(false);
+    lastScrollYRef.current = 0;
+    currentParagraphRef.current = activeDocument?.lastParagraphIndex ?? 0;
+  }, [activeDocument?.id, setIsReaderChromeHidden]);
 
   // Scroll to saved reading position on initial load of a document
   useEffect(() => {
-    if (!activeDocument || activeDocument.lastParagraphIndex <= 0) return;
+    if (!activeDocument || activeDocument.lastParagraphIndex <= 0 || viewMode !== 'text') return;
     const el = paragraphRefs.current[activeDocument.lastParagraphIndex];
     if (el) {
       el.scrollIntoView({ behavior: 'auto', block: 'center' });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeDocument?.id]);
+  }, [activeDocument?.id, viewMode]);
 
   // Track reading progress via IntersectionObserver
   useEffect(() => {
-    if (!activeDocument || activeDocument.paragraphs.length === 0) return;
+    if (!activeDocument || activeDocument.paragraphs.length === 0 || viewMode !== 'text') return;
     const observer = new IntersectionObserver(
       (entries) => {
         const visible = entries
@@ -100,6 +149,7 @@ export function ReaderView() {
           .filter((n) => !Number.isNaN(n));
         if (visible.length > 0) {
           const topIdx = Math.min(...visible);
+          currentParagraphRef.current = topIdx;
           void updateDocumentProgress(activeDocument.id, topIdx);
         }
       },
@@ -111,7 +161,71 @@ export function ReaderView() {
     });
 
     return () => observer.disconnect();
-  }, [activeDocument, updateDocumentProgress]);
+  }, [activeDocument, updateDocumentProgress, viewMode]);
+
+  // Auto-hide header and bottom nav on scroll for immersive reading (especially on mobile)
+  useEffect(() => {
+    let ticking = false;
+    const overlaysOpen =
+      showSearchBar || showChatDrawer || showContextModal || showChaptersDrawer || showQuickPrefs;
+
+    const onScroll = () => {
+      if (ticking) return;
+      ticking = true;
+      window.requestAnimationFrame(() => {
+        const currentY = window.scrollY;
+        const delta = currentY - lastScrollYRef.current;
+
+        if (overlaysOpen || currentY < 48) {
+          setIsReaderChromeHidden(false);
+        } else if (delta > 28 && currentY > 90) {
+          setIsReaderChromeHidden(true);
+        } else if (delta < -32) {
+          setIsReaderChromeHidden(false);
+        }
+
+        if (Math.abs(delta) > 20) {
+          lastScrollYRef.current = currentY;
+        }
+        ticking = false;
+      });
+    };
+
+    if (overlaysOpen) {
+      setIsReaderChromeHidden(false);
+    }
+
+    window.addEventListener('scroll', onScroll, { passive: true });
+    return () => window.removeEventListener('scroll', onScroll);
+  }, [
+    showSearchBar,
+    showChatDrawer,
+    showContextModal,
+    showChaptersDrawer,
+    showQuickPrefs,
+    setIsReaderChromeHidden,
+  ]);
+
+  // Ctrl+F / Cmd+F opens in-book search bar
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
+        event.preventDefault();
+        setShowSearchBar(true);
+        setIsReaderChromeHidden(false);
+        window.setTimeout(() => searchInputRef.current?.focus(), 40);
+      } else if (event.key === 'Escape') {
+        setSelection(null);
+        setShowContextModal(false);
+        setShowChaptersDrawer(false);
+        setShowQuickPrefs(false);
+        setShowChatDrawer(false);
+        setShowSearchBar(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [setIsReaderChromeHidden]);
 
   // Compute safe fallback position when CSS Anchor Positioning isn't supported
   useEffect(() => {
@@ -144,21 +258,50 @@ export function ReaderView() {
     };
   }, [selection, inspectorMode]);
 
-  // Close floating inspector on Escape
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setSelection(null);
-        setShowContextModal(false);
+  const jumpToParagraph = useCallback(
+    (targetIndex: number, saveReturn = true) => {
+      if (!activeDocument) return;
+      const clamped = Math.max(0, Math.min(targetIndex, activeDocument.paragraphs.length - 1));
+      if (saveReturn && Math.abs(clamped - currentParagraphRef.current) > 2) {
+        setReturnParagraphIndex(currentParagraphRef.current);
       }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+      setViewMode('text');
+      setIsReaderChromeHidden(false);
+      window.setTimeout(() => {
+        const el = paragraphRefs.current[clamped];
+        if (el) {
+          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+      }, 40);
+    },
+    [activeDocument, setIsReaderChromeHidden],
+  );
+
+  const navigateSearchMatch = (delta: number) => {
+    if (searchResults.length === 0) return;
+    const nextIdx = (activeMatchIdx + delta + searchResults.length) % searchResults.length;
+    setActiveMatchIdx(nextIdx);
+    jumpToParagraph(searchResults[nextIdx].paragraphIndex, true);
+  };
+
+  useEffect(() => {
+    setActiveMatchIdx(0);
+    if (searchResults.length > 0) {
+      const target = searchResults[0].paragraphIndex;
+      const el = paragraphRefs.current[target];
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchQuery]);
 
   const handleWordClick = useCallback(
     (paragraphIndex: number, wordIndex: number, el: HTMLElement) => {
       if (!activeDocument) return;
+      // Clicking a word brings back header & footer for quick navigation
+      setIsReaderChromeHidden(false);
+
       const paragraph = activeDocument.paragraphs[paragraphIndex];
       if (!paragraph) return;
       const term = buildPhraseFromRange(paragraph.text, wordIndex, wordIndex);
@@ -178,7 +321,32 @@ export function ReaderView() {
       setSelection(newSelection);
       setSheetExpanded(false);
     },
-    [activeDocument],
+    [activeDocument, setIsReaderChromeHidden],
+  );
+
+  const handlePdfWordClick = useCallback(
+    (word: string, sentence: string, pageNum: number, el: HTMLElement) => {
+      if (!activeDocument) return;
+      setIsReaderChromeHidden(false);
+      const approxParagraph = Math.min(
+        Math.max(0, activeDocument.paragraphs.length - 1),
+        Math.floor((pageNum / Math.max(1, activeDocument.paragraphs.length)) * activeDocument.paragraphs.length),
+      );
+      setSelection({
+        documentId: activeDocument.id,
+        paragraphIndex: approxParagraph,
+        startWordIndex: 0,
+        endWordIndex: 0,
+        term: word,
+        sentence,
+        anchorEl: el,
+        anchorRect: el.getBoundingClientRect(),
+        anchorId: '--active-word',
+        fromPdfOriginal: true,
+      });
+      setSheetExpanded(false);
+    },
+    [activeDocument, setIsReaderChromeHidden],
   );
 
   const handleLookupComplete = useCallback(
@@ -240,6 +408,12 @@ export function ReaderView() {
     }
   };
 
+  const handleAskInChat = useCallback((prompt: string) => {
+    setSelection(null);
+    setChatInitialPrompt(prompt);
+    setShowChatDrawer(true);
+  }, []);
+
   if (!activeDocument) {
     return (
       <div className="page-container">
@@ -258,10 +432,8 @@ export function ReaderView() {
   const activeParagraphWordCount = activeParagraph
     ? getWordsFromParagraph(activeParagraph.text).length
     : 0;
-
   const canExpandLeft = Boolean(selection && selection.startWordIndex > 0);
   const canExpandRight = Boolean(selection && selection.endWordIndex < activeParagraphWordCount - 1);
-
   const defaultLangName = getLanguageByCode(settings.defaultTargetLanguage).name;
 
   const fontClass =
@@ -284,12 +456,29 @@ export function ReaderView() {
       canExpandRight={canExpandRight}
       onClose={() => setSelection(null)}
       onLookupComplete={handleLookupComplete}
+      onJumpToParagraph={(pIdx) => jumpToParagraph(pIdx, true)}
+      onAskInChat={handleAskInChat}
     />
   ) : null;
 
+  const activeChapter = [...(activeDocument.chapters ?? [])]
+    .reverse()
+    .find((ch) => ch.paragraphIndex <= activeDocument.lastParagraphIndex);
+
   return (
     <div className="reader-wrapper">
-      <div className="reader-toolbar">
+      {/* Slim fixed progress line visible while chrome is auto-hidden */}
+      <div
+        className={`immersive-progress-bar ${isReaderChromeHidden ? 'is-visible' : ''}`}
+        aria-hidden="true"
+      >
+        <div
+          className="immersive-progress-fill"
+          style={{ width: `${activeDocument.progressPercent}%` }}
+        />
+      </div>
+
+      <div className={`reader-toolbar ${isReaderChromeHidden ? 'is-chrome-hidden' : ''}`}>
         <div className="reader-toolbar-left">
           <button
             type="button"
@@ -302,59 +491,71 @@ export function ReaderView() {
           </button>
           <div style={{ minWidth: 0 }}>
             <div className="reader-doc-title">{activeDocument.title}</div>
-            <span className="reader-progress-chip">{activeDocument.progressPercent}% lido</span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <span className="reader-progress-chip">{activeDocument.progressPercent}% lido</span>
+              {isIndexingThisDoc && (
+                <span className="indexing-chip">
+                  <Loader2 size={10} className="spin" /> IA lendo obra...
+                </span>
+              )}
+            </div>
           </div>
         </div>
 
         <div className="reader-toolbar-right">
-          <select
-            className="select select-compact"
-            aria-label="Traduzir este arquivo para"
-            title="Idioma de tradução deste arquivo"
-            value={activeDocument.targetLanguageOverride ?? ''}
-            onChange={(e) =>
-              void updateDocumentTargetLanguage(activeDocument.id, e.target.value || null)
-            }
+          <button
+            type="button"
+            className="btn-icon"
+            title="Capítulos e sumário"
+            aria-label="Abrir capítulos e sumário"
+            onClick={() => setShowChaptersDrawer(true)}
           >
-            <option value="">Para: Padrão ({defaultLangName})</option>
-            {SUPPORTED_LANGUAGES.map((lang) => (
-              <option key={lang.code} value={lang.code}>
-                Para: {lang.name}
-              </option>
-            ))}
-          </select>
+            <List size={18} />
+          </button>
 
           <button
             type="button"
-            className="btn btn-sm"
-            onClick={() => setShowContextModal(true)}
-            title="Ver resumo e contexto do documento"
+            className={`btn-icon ${showSearchBar ? 'is-active' : ''}`}
+            title="Buscar no texto (Ctrl+F)"
+            aria-label="Buscar no texto"
+            onClick={() => {
+              setShowSearchBar((prev) => !prev);
+              window.setTimeout(() => searchInputRef.current?.focus(), 40);
+            }}
+          >
+            <Search size={17} />
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-sm btn-chat-trigger"
+            title="Perguntar à IA sobre este livro"
+            onClick={() => setShowChatDrawer(true)}
           >
             <Sparkles size={14} />
-            <span className="desktop-only">Contexto</span>
+            <span className="desktop-only">Perguntar à IA</span>
           </button>
+
+          {activeDocument.hasOriginalPdf && (
+            <button
+              type="button"
+              className={`btn btn-sm ${viewMode === 'pdf' ? 'btn-primary' : ''}`}
+              title={viewMode === 'pdf' ? 'Voltar ao modo texto fluido' : 'Ver PDF original'}
+              onClick={() => setViewMode((m) => (m === 'pdf' ? 'text' : 'pdf'))}
+            >
+              <FileText size={14} />
+              <span className="desktop-only">{viewMode === 'pdf' ? 'Texto' : 'PDF'}</span>
+            </button>
+          )}
 
           <button
             type="button"
-            className="btn-icon desktop-only"
-            title="Diminuir fonte"
-            aria-label="Diminuir fonte"
-            onClick={() =>
-              void updateSettings((prev) => ({ ...prev, fontSize: Math.max(14, prev.fontSize - 1) }))
-            }
+            className="btn-icon"
+            title="Ajustes rápidos de leitura"
+            aria-label="Ajustes rápidos de leitura"
+            onClick={() => setShowQuickPrefs(true)}
           >
-            A-
-          </button>
-          <button
-            type="button"
-            className="btn-icon desktop-only"
-            title="Aumentar fonte"
-            aria-label="Aumentar fonte"
-            onClick={() =>
-              void updateSettings((prev) => ({ ...prev, fontSize: Math.min(30, prev.fontSize + 1) }))
-            }
-          >
-            A+
+            <Type size={17} />
           </button>
 
           <button
@@ -373,88 +574,162 @@ export function ReaderView() {
         </div>
       </div>
 
-      <div className={`reader-layout ${isSplitMode ? 'is-split' : ''}`}>
-        <div
-          className="reader-scroll-pane"
-          onClick={(e) => {
-            if (e.target === e.currentTarget && inspectorMode === 'floating') {
-              setSelection(null);
-            }
-          }}
-        >
-          <div
-            className={`reader-column ${fontClass}`}
-            style={{
-              maxWidth: `${settings.maxReadingWidth}px`,
-              fontSize: `${settings.fontSize}px`,
-              lineHeight: settings.lineHeight,
+      {/* Ctrl+F Search Bar */}
+      {showSearchBar && (
+        <div className="reader-search-bar" role="search" aria-label="Buscar neste documento">
+          <Search size={15} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
+          <input
+            ref={searchInputRef}
+            type="search"
+            className="reader-search-input"
+            placeholder="Buscar no texto (ignora acentos)..."
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                navigateSearchMatch(e.shiftKey ? -1 : 1);
+              }
+            }}
+          />
+          <span className="reader-progress-chip">
+            {searchQuery.trim().length < 2
+              ? ''
+              : searchResults.length > 0
+                ? `${activeMatchIdx + 1}/${searchResults.length}`
+                : '0 encontrados'}
+          </span>
+          <button
+            type="button"
+            className="btn-icon"
+            disabled={searchResults.length === 0}
+            aria-label="Ocorrência anterior"
+            onClick={() => navigateSearchMatch(-1)}
+          >
+            <ChevronUp size={16} />
+          </button>
+          <button
+            type="button"
+            className="btn-icon"
+            disabled={searchResults.length === 0}
+            aria-label="Próxima ocorrência"
+            onClick={() => navigateSearchMatch(1)}
+          >
+            <ChevronDown size={16} />
+          </button>
+          <button
+            type="button"
+            className="btn-icon"
+            aria-label="Fechar busca"
+            onClick={() => {
+              setShowSearchBar(false);
+              setSearchQuery('');
             }}
           >
-            <div className="reader-tip-banner">
-              <Sparkles size={16} style={{ color: 'var(--accent)', flexShrink: 0 }} />
-              <span>
-                Clique em qualquer palavra para ver tradução, definição, Wikipédia e o significado no contexto.
-              </span>
-            </div>
-
-            {activeDocument.paragraphs.map((paragraph, pIdx) => {
-              const tokens = tokenizeParagraph(paragraph.text);
-              const isDeferred = pIdx >= 12;
-              const Tag = paragraph.isHeading ? 'h2' : 'p';
-              const className = [
-                paragraph.isHeading ? 'reader-heading' : 'reader-paragraph',
-                isDeferred ? 'reader-paragraph-deferred' : '',
-              ]
-                .filter(Boolean)
-                .join(' ');
-
-              return (
-                <Tag
-                  key={paragraph.id}
-                  data-p-index={pIdx}
-                  ref={(el) => {
-                    paragraphRefs.current[pIdx] = el;
-                  }}
-                  className={className}
-                >
-                  {tokens.map((token, tIdx) => {
-                    if (token.type === 'separator' || token.wordIndex === undefined) {
-                      return <span key={tIdx}>{token.text}</span>;
-                    }
-
-                    const isSelected =
-                      selection?.paragraphIndex === pIdx &&
-                      token.wordIndex >= selection.startWordIndex &&
-                      token.wordIndex <= selection.endWordIndex;
-                    const isPrimaryAnchor =
-                      selection?.paragraphIndex === pIdx &&
-                      token.wordIndex === selection.startWordIndex;
-                    const isSaved = savedTermsSet.has(token.text.toLowerCase());
-
-                    return (
-                      <button
-                        key={tIdx}
-                        type="button"
-                        className={`word-token ${isSelected ? 'is-selected' : ''} ${isSaved ? 'is-saved' : ''}`}
-                        style={
-                          isPrimaryAnchor && SUPPORTS_ANCHOR_POSITIONING && inspectorMode === 'floating'
-                            ? ({ anchorName: '--active-word' } as React.CSSProperties)
-                            : undefined
-                        }
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleWordClick(pIdx, token.wordIndex!, e.currentTarget);
-                        }}
-                      >
-                        {token.text}
-                      </button>
-                    );
-                  })}
-                </Tag>
-              );
-            })}
-          </div>
+            <X size={16} />
+          </button>
         </div>
+      )}
+
+      <div className={`reader-layout ${isSplitMode ? 'is-split' : ''}`}>
+        {viewMode === 'pdf' && activeDocument.hasOriginalPdf ? (
+          <PdfOriginalViewer doc={activeDocument} onSelectWord={handlePdfWordClick} />
+        ) : (
+          <div
+            className="reader-scroll-pane"
+            onClick={(e) => {
+              if (e.target === e.currentTarget && inspectorMode === 'floating') {
+                setSelection(null);
+              }
+            }}
+          >
+            <div
+              className={`reader-column ${fontClass}`}
+              style={{
+                maxWidth: `${settings.maxReadingWidth}px`,
+                fontSize: `${settings.fontSize}px`,
+                lineHeight: settings.lineHeight,
+              }}
+            >
+              <div className="reader-tip-banner">
+                <Sparkles size={16} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+                <span>
+                  Toque em qualquer palavra para ver contexto, personagens, jargões ou tradução. Role para baixo para leitura em tela cheia.
+                </span>
+              </div>
+
+              {activeDocument.paragraphs.map((paragraph, pIdx) => {
+                const tokens = tokenizeParagraph(paragraph.text);
+                const isDeferred = pIdx >= 12 && !searchMatchParagraphSet.has(pIdx);
+                const Tag = paragraph.isHeading ? 'h2' : 'p';
+                const isCurrentSearchPara =
+                  searchResults.length > 0 && searchResults[activeMatchIdx]?.paragraphIndex === pIdx;
+                const className = [
+                  paragraph.isHeading ? 'reader-heading' : 'reader-paragraph',
+                  isDeferred ? 'reader-paragraph-deferred' : '',
+                  isCurrentSearchPara ? 'is-search-current-para' : '',
+                ]
+                  .filter(Boolean)
+                  .join(' ');
+
+                return (
+                  <Tag
+                    key={paragraph.id}
+                    data-p-index={pIdx}
+                    ref={(el) => {
+                      paragraphRefs.current[pIdx] = el;
+                    }}
+                    className={className}
+                  >
+                    {tokens.map((token, tIdx) => {
+                      if (token.type === 'separator' || token.wordIndex === undefined) {
+                        return <span key={tIdx}>{token.text}</span>;
+                      }
+
+                      const isSelected =
+                        selection?.paragraphIndex === pIdx &&
+                        token.wordIndex >= selection.startWordIndex &&
+                        token.wordIndex <= selection.endWordIndex;
+                      const isPrimaryAnchor =
+                        selection?.paragraphIndex === pIdx &&
+                        token.wordIndex === selection.startWordIndex;
+                      const isSaved = savedTermsSet.has(token.text.toLowerCase());
+                      const isSearchMatch =
+                        normSearchQuery.length >= 2 &&
+                        normalizeText(token.text).includes(normSearchQuery);
+
+                      return (
+                        <button
+                          key={tIdx}
+                          type="button"
+                          className={[
+                            'word-token',
+                            isSelected ? 'is-selected' : '',
+                            isSaved ? 'is-saved' : '',
+                            isSearchMatch ? 'is-search-match' : '',
+                          ]
+                            .filter(Boolean)
+                            .join(' ')}
+                          style={
+                            isPrimaryAnchor && SUPPORTS_ANCHOR_POSITIONING && inspectorMode === 'floating'
+                              ? ({ anchorName: '--active-word' } as React.CSSProperties)
+                              : undefined
+                          }
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleWordClick(pIdx, token.wordIndex!, e.currentTarget);
+                          }}
+                        >
+                          {token.text}
+                        </button>
+                      );
+                    })}
+                  </Tag>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {isSplitMode && (
           <aside className="split-panel" aria-label="Painel de tradução e contexto">
@@ -463,7 +738,7 @@ export function ReaderView() {
                 <Sparkles size={24} style={{ color: 'var(--accent)' }} />
                 <h3 style={{ fontSize: '1rem' }}>Tela dividida ativa</h3>
                 <p style={{ margin: 0, fontSize: '0.86rem' }}>
-                  Clique em qualquer palavra ou título ao lado para ver a tradução, definição e contexto aqui sem cobrir o texto.
+                  Clique em qualquer palavra ou use "Perguntar à IA" para explorar o texto sem cobrir a leitura.
                 </p>
               </div>
             )}
@@ -491,6 +766,21 @@ export function ReaderView() {
           </aside>
         )}
       </div>
+
+      {/* Floating return button after jumping via chapter/search/citation */}
+      {returnParagraphIndex !== null && (
+        <button
+          type="button"
+          className="return-jump-btn"
+          onClick={() => {
+            const target = returnParagraphIndex;
+            setReturnParagraphIndex(null);
+            jumpToParagraph(target, false);
+          }}
+        >
+          <Undo2 size={14} /> Voltar para §{returnParagraphIndex + 1}
+        </button>
+      )}
 
       {/* Floating Popover Mode */}
       {selection && inspectorMode === 'floating' && (
@@ -534,6 +824,199 @@ export function ReaderView() {
         </>
       )}
 
+      {/* Chapters & Progress Drawer */}
+      {showChaptersDrawer && (
+        <div
+          className="modal-backdrop"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowChaptersDrawer(false);
+          }}
+        >
+          <div className="modal-card" role="dialog" aria-modal="true" aria-labelledby="chapters-title">
+            <div className="modal-header">
+              <h2 id="chapters-title">Capítulos e Navegação</h2>
+              <button
+                type="button"
+                className="btn-icon"
+                aria-label="Fechar"
+                onClick={() => setShowChaptersDrawer(false)}
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="field-group">
+              <label className="field-label" htmlFor="jump-slider">
+                Ir para ponto do texto: {activeDocument.progressPercent}% (parágrafo{' '}
+                {activeDocument.lastParagraphIndex + 1} de {activeDocument.paragraphs.length})
+              </label>
+              <input
+                id="jump-slider"
+                type="range"
+                min={0}
+                max={Math.max(0, activeDocument.paragraphs.length - 1)}
+                value={activeDocument.lastParagraphIndex}
+                onChange={(e) => jumpToParagraph(Number(e.target.value), true)}
+              />
+            </div>
+
+            <div className="chapters-list">
+              {(activeDocument.chapters ?? []).length === 0 ? (
+                <p className="field-hint" style={{ margin: 0 }}>
+                  Nenhum capítulo separado detectado neste texto — use a barra acima ou a busca (Ctrl+F).
+                </p>
+              ) : (
+                (activeDocument.chapters ?? []).map((ch) => {
+                  const isCurrent = activeChapter?.id === ch.id;
+                  return (
+                    <button
+                      key={ch.id}
+                      type="button"
+                      className={`chapter-item ${isCurrent ? 'is-active' : ''}`}
+                      style={{ paddingLeft: `${12 + (ch.level - 1) * 14}px` }}
+                      onClick={() => {
+                        setShowChaptersDrawer(false);
+                        jumpToParagraph(ch.paragraphIndex, true);
+                      }}
+                    >
+                      <span>{ch.title}</span>
+                      <span className="reader-progress-chip">§{ch.paragraphIndex + 1}</span>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  setShowChaptersDrawer(false);
+                  setShowContextModal(true);
+                }}
+              >
+                <Sparkles size={14} /> Ver contexto e personagens
+              </button>
+              <button type="button" className="btn btn-primary" onClick={() => setShowChaptersDrawer(false)}>
+                Fechar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Quick Reading Prefs Modal (Aa) */}
+      {showQuickPrefs && (
+        <div
+          className="modal-backdrop"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowQuickPrefs(false);
+          }}
+        >
+          <div className="modal-card" role="dialog" aria-modal="true" aria-labelledby="quick-prefs-title">
+            <div className="modal-header">
+              <h2 id="quick-prefs-title">Ajustes Rápidos de Leitura</h2>
+              <button
+                type="button"
+                className="btn-icon"
+                aria-label="Fechar"
+                onClick={() => setShowQuickPrefs(false)}
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="field-group">
+              <label className="field-label" htmlFor="quick-target-lang">
+                Traduzir este arquivo para
+              </label>
+              <select
+                id="quick-target-lang"
+                className="select"
+                value={activeDocument.targetLanguageOverride ?? ''}
+                onChange={(e) =>
+                  void updateDocumentTargetLanguage(activeDocument.id, e.target.value || null)
+                }
+              >
+                <option value="">Padrão global ({defaultLangName})</option>
+                {SUPPORTED_LANGUAGES.map((lang) => (
+                  <option key={lang.code} value={lang.code}>
+                    {lang.name} ({lang.nativeName})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="settings-row">
+              <div className="field-group">
+                <label className="field-label" htmlFor="quick-theme">
+                  Tema
+                </label>
+                <select
+                  id="quick-theme"
+                  className="select"
+                  value={settings.theme}
+                  onChange={(e) => void updateSettings({ theme: e.target.value as ReadingTheme })}
+                >
+                  <option value="system">Sistema</option>
+                  <option value="light">Claro</option>
+                  <option value="sepia">Sépia</option>
+                  <option value="dark">Escuro</option>
+                  <option value="amoled">AMOLED</option>
+                </select>
+              </div>
+              <div className="field-group">
+                <label className="field-label" htmlFor="quick-font">
+                  Fonte
+                </label>
+                <select
+                  id="quick-font"
+                  className="select"
+                  value={settings.fontFamily}
+                  onChange={(e) => void updateSettings({ fontFamily: e.target.value as FontFamily })}
+                >
+                  <option value="serif">Serifada</option>
+                  <option value="sans">Sans-serif</option>
+                  <option value="mono">Monoespaçada</option>
+                  <option value="dyslexic">Espaçada (Legibilidade)</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="field-group">
+              <label className="field-label" htmlFor="quick-font-size">
+                Tamanho da fonte: {settings.fontSize}px
+              </label>
+              <input
+                id="quick-font-size"
+                type="range"
+                min={14}
+                max={30}
+                value={settings.fontSize}
+                onChange={(e) => void updateSettings({ fontSize: Number(e.target.value) })}
+              />
+            </div>
+
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  setShowQuickPrefs(false);
+                  setShowContextModal(true);
+                }}
+              >
+                Contexto / Idioma original
+              </button>
+              <button type="button" className="btn btn-primary" onClick={() => setShowQuickPrefs(false)}>
+                Concluir
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Document Context Modal */}
       {showContextModal && (
         <div
@@ -544,7 +1027,7 @@ export function ReaderView() {
         >
           <div className="modal-card" role="dialog" aria-modal="true" aria-labelledby="ctx-modal-title">
             <div className="modal-header">
-              <h2 id="ctx-modal-title">Contexto do Documento</h2>
+              <h2 id="ctx-modal-title">Contexto e Memória da Obra</h2>
               <button
                 type="button"
                 className="btn-icon"
@@ -579,7 +1062,7 @@ export function ReaderView() {
               <>
                 <div className="inspector-section">
                   <div className="inspector-section-head">
-                    <span>Tema / Domínio</span>
+                    <span>{activeDocument.contextProfile.genre || 'Tema / Domínio'}</span>
                     <span>{activeDocument.contextProfile.generatedBy === 'ai' ? 'IA' : 'Local'}</span>
                   </div>
                   <p className="inspector-body-text">{activeDocument.contextProfile.domain}</p>
@@ -592,9 +1075,23 @@ export function ReaderView() {
                   <p className="inspector-body-text">{activeDocument.contextProfile.summary}</p>
                 </div>
 
+                {activeDocument.contextProfile.charactersOrEntities &&
+                  activeDocument.contextProfile.charactersOrEntities.length > 0 && (
+                    <div className="field-group">
+                      <span className="field-label">Personagens e Entidades</span>
+                      <div className="key-terms-list">
+                        {activeDocument.contextProfile.charactersOrEntities.map((ent, idx) => (
+                          <div key={idx} className="key-term-item">
+                            <strong>{ent.name}</strong> ({ent.role}): {ent.details}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
                 {activeDocument.contextProfile.keyTerms.length > 0 && (
                   <div className="field-group">
-                    <span className="field-label">Termos-chave mapeados</span>
+                    <span className="field-label">Termos-chave / Jargões mapeados</span>
                     <div className="key-terms-list">
                       {activeDocument.contextProfile.keyTerms.map((item, idx) => (
                         <div key={idx} className="key-term-item">
@@ -607,9 +1104,7 @@ export function ReaderView() {
               </>
             )}
 
-            {analyzeError && (
-              <div className="alert-banner alert-error">{analyzeError}</div>
-            )}
+            {analyzeError && <div className="alert-banner alert-error">{analyzeError}</div>}
 
             <div className="modal-footer">
               <button type="button" className="btn" onClick={() => setShowContextModal(false)}>
@@ -623,7 +1118,7 @@ export function ReaderView() {
               >
                 {isAnalyzingContext ? (
                   <>
-                    <Loader2 size={15} className="spin" /> Analisando...
+                    <Loader2 size={15} className="spin" /> Analisando obra...
                   </>
                 ) : (
                   <>
@@ -635,6 +1130,17 @@ export function ReaderView() {
           </div>
         </div>
       )}
+
+      {/* Integrated Document Chat Drawer */}
+      <DocumentChatDrawer
+        doc={activeDocument}
+        isOpen={showChatDrawer}
+        currentParagraphIndex={currentParagraphRef.current}
+        initialPrompt={chatInitialPrompt}
+        onConsumeInitialPrompt={() => setChatInitialPrompt(null)}
+        onJumpToParagraph={(pIdx) => jumpToParagraph(pIdx, true)}
+        onClose={() => setShowChatDrawer(false)}
+      />
     </div>
   );
 }

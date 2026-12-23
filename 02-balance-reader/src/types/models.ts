@@ -8,10 +8,25 @@ export interface DocumentParagraph {
   chapterTitle?: string;
 }
 
+export interface DocumentChapter {
+  id: string;
+  title: string;
+  paragraphIndex: number;
+  level: number;
+}
+
+export interface DocumentEntity {
+  name: string;
+  role: string;
+  details: string;
+}
+
 export interface DocumentContextProfile {
   summary: string;
+  genre?: string;
   domain: string;
   detectedLanguage: string;
+  charactersOrEntities?: DocumentEntity[];
   keyTerms: Array<{ term: string; meaning: string }>;
   generatedBy: 'ai' | 'local';
   updatedAt: number;
@@ -27,11 +42,32 @@ export interface ReaderDocument {
   /** When empty/null, inherits AppSettings.defaultTargetLanguage */
   targetLanguageOverride: string | null;
   paragraphs: DocumentParagraph[];
+  chapters?: DocumentChapter[];
+  hasOriginalPdf?: boolean;
   wordCount: number;
   lastParagraphIndex: number;
   progressPercent: number;
   contextProfile: DocumentContextProfile | null;
   createdAt: number;
+  updatedAt: number;
+}
+
+export interface ChatCitation {
+  paragraphIndex: number;
+  excerpt: string;
+}
+
+export interface ChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  citations?: ChatCitation[];
+  createdAt: number;
+}
+
+export interface DocumentChatHistory {
+  documentId: string;
+  messages: ChatMessage[];
   updatedAt: number;
 }
 
@@ -59,7 +95,13 @@ export type MobileInspectorMode = 'bottom-sheet' | 'floating';
 
 export type SearchEngineId = 'google' | 'duckduckgo' | 'bing' | 'perplexity' | 'wikipedia';
 
-export type AiProviderMode = 'free-smart' | 'gemini' | 'groq' | 'chrome-ai' | 'openai-compatible';
+export type AiProviderMode =
+  | 'free-smart'
+  | 'gemini'
+  | 'groq'
+  | 'openrouter'
+  | 'chrome-ai'
+  | 'openai-compatible';
 
 export interface AiConfig {
   provider: AiProviderMode;
@@ -131,6 +173,8 @@ export interface WordLookupResult {
   contextOrigin: 'ai' | 'local' | null;
   contextProviderLabel?: string;
   sentenceTranslation?: string | null;
+  earlierMentions?: ChatCitation[];
+  entityMatch?: DocumentEntity | null;
   updatedAt: number;
 }
 
@@ -158,4 +202,5 @@ export interface WordSelection {
   anchorEl: HTMLElement | null;
   anchorRect: DOMRect | null;
   anchorId: string;
+  fromPdfOriginal?: boolean;
 }

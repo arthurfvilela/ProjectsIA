@@ -1,14 +1,15 @@
-# BalanceReader v1.0.0
+# BalanceReader v2.0.0
 
-Leitor inteligente para **Web (PWA)** e **Android (Capacitor)** focado em leitura em idiomas estrangeiros e textos complexos/técnicos.
+Leitor inteligente para **Web (PWA)** e **Android (Capacitor)** focado em leitura de livros, artigos técnicos, poesia e textos em idiomas estrangeiros.
 
-Ao clicar em qualquer palavra ou expandir uma expressão (`← expandir` / `expandir →`), o app exibe:
-- **Tradução direta** no topo (com idioma padrão global ou personalizado **por arquivo**).
-- **Definição por contexto (IA)** levando em conta o perfil do documento e o trecho ao redor.
-- **Definição de dicionário** (Free Dictionary API / Wiktionary).
-- **Wikipédia** (resumo inline + link direto).
-- **Busca na web** no motor configurado (Google, DuckDuckGo, Bing, Perplexity ou Wikipédia).
-- **Pronúncia em áudio (TTS)** e **Vocabulário salvo** com exportação para Anki (`.tsv`).
+### Principais recursos (v2.0.0)
+- **PDF Inteligente + Modo Original Fiel:** parser v2 com detecção automática de 2 colunas, remoção de cabeçalhos/rodapés repetitivos, reconstrução de parágrafos e **alternância instantânea para o PDF original** (com palavras clicáveis sobre a página real).
+- **Explicação Real no Contexto (sem "mesmo idioma"):** em textos no mesmo idioma, a explicação didática de jargões e termos técnicos sobe automaticamente para o topo.
+- **Memória da Obra (Personagens, Poesia e Referências Anteriores):** ao enviar um arquivo com token de IA configurado, o app lê automaticamente a obra e mapeia personagens, entidades e termos-chave. Ao clicar num nome ou palavra, mostra **aparições anteriores sem spoilers**.
+- **Chat Integrado ao Livro ("Perguntar à IA"):** pesquise e tire dúvidas sobre o texto ou conceitos relacionados sem sair do app, com citações clicáveis (`§N`).
+- **Leitura Profissional:** busca no texto (`Ctrl+F` / ícone de lupa, ignorando acentos), sumário de **Capítulos + slider de progresso**, botão **"Voltar para §N"** e **modo leitura imersivo no celular** (cabeçalho e rodapé recolhem ao rolar e voltam ao tocar numa palavra).
+- **Onboarding de Token para Leigos:** botão **`O que é token?`**, cartões visuais de **Google Gemini**, **Groq** e **OpenRouter** com links diretos para gerar chave gratuita, passo a passo em 3 etapas e botões Colar/Mostrar.
+- **Ícone e Splash Screen próprios** gerados para Web PWA e Android Launcher (Adaptive Icon + Round + Splash).
 
 ---
 
@@ -19,7 +20,7 @@ npm install
 npm run dev
 ```
 
-Build de produção (gera `dist/` com PWA e service worker):
+Build de produção:
 
 ```bash
 npm run build
@@ -28,35 +29,19 @@ npm run preview
 
 ---
 
-## Como publicar o site gratuitamente
-
-Qualquer host estático gratuito funciona (custo **R$ 0**):
-
-- **Vercel** ou **Netlify**: conecte o repositório, defina Build Command `npm run build` e Output Directory `dist`.
-- **Cloudflare Pages**: mesmo esquema (`npm run build` → `dist`).
-
-Como os livros, progresso, vocabulário e cache ficam salvos no **IndexedDB do próprio dispositivo**, não há custo de banco de dados ou armazenamento em servidor.
-
----
-
 ## Como gerar o app Android (.apk) com Capacitor
 
 ### Opção 1 — Pela nuvem com GitHub Actions (sem Android Studio)
-
-Este projeto já inclui um workflow pronto que compila o `.apk` gratuitamente no GitHub:
 
 - **Se o repositório for apenas `02-balance-reader/`:** `.github/workflows/build-android.yml`
 - **Se o repositório for a pasta `ProjectIA/` (monorepo):** `../.github/workflows/balance-reader-android.yml`
 
 Passo a passo:
-1. Suba o código para a branch `main` (ou `master`) no GitHub.
-2. Abra a aba **Actions** no repositório (o build inicia automaticamente ou clique em **Run workflow**).
-3. Quando concluir, entre na execução e baixe o artefato **`BalanceReader-Android-APK`** (`BalanceReader-debug.apk`).
-4. Transfira o `.apk` para o celular Android e instale.
+1. Envie as alterações (`git add .`, `git commit`, `git push`) para a branch `main`.
+2. Abra a aba **Actions** no repositório.
+3. Quando concluir verde, baixe o artefato **`BalanceReader-Android-APK`** (`BalanceReader-debug.apk`).
 
 ### Opção 2 — Localmente com Android Studio
-
-O projeto Android já está configurado em `capacitor.config.ts` e na pasta `android/`:
 
 ```bash
 npm run build
@@ -64,33 +49,27 @@ npx cap sync
 npx cap open android
 ```
 
-No **Android Studio**, basta aguardar o Gradle sincronizar e usar **Build → Build Bundle(s) / APK(s) → Build APK(s)** (ou rodar direto em um celular conectado via USB).
+---
 
-Sempre que alterar o código Web, execute `npm run build` e depois `npx cap sync` para atualizar o app Android.
+## Provedores de IA gratuitos
+
+Em **Ajustes → Inteligência Artificial**:
+1. **Gratuito sem token (padrão):** busca local, referências anteriores, dicionário/Wiktionary (com fallback de busca), Wikipédia e tradução da frase inteira.
+2. **Google Gemini (recomendado — grátis):** https://aistudio.google.com/apikey
+3. **Groq / Llama 3.3 (ultrarrápido — grátis):** https://console.groq.com/keys
+4. **OpenRouter (modelos grátis):** https://openrouter.ai/keys
+5. **Chrome AI Local (Gemini Nano)** ou **Endpoint customizado (Ollama / proxy)**.
 
 ---
 
-## Como funciona a IA gratuita
+## Mapa de Arquivos
 
-O BalanceReader oferece 5 modos em **Ajustes → Inteligência Artificial**:
-
-1. **Gratuito sem chave (padrão):** usa tradução da frase inteira no contexto + definições de dicionário + perfil local do documento. Zero configuração e custo R$ 0.
-2. **Google Gemini (chave grátis — recomendado):** gere uma chave gratuita em [Google AI Studio](https://aistudio.google.com/app/apikey) e cole em Ajustes. A chave fica salva apenas no seu aparelho.
-3. **Groq / Llama 3.3 (chave grátis e rápida):** gere uma chave gratuita em [Groq Console](https://console.groq.com/keys).
-4. **Chrome AI Local (Gemini Nano):** usa o modelo embutido do navegador quando disponível.
-5. **Endpoint customizado compatível com OpenAI:** ideal para apontar para um proxy gratuito (Cloudflare Worker / Vercel Function) ou para o **Ollama** rodando localmente.
-
----
-
-## Arquitetura do Projeto
-
-- `src/types/models.ts` — contratos TypeScript (`ReaderDocument`, `AppSettings`, `VocabularyEntry`, `WordLookupResult`, `BackupPayload`).
-- `src/data/` — idiomas suportados, motores de busca, configurações padrão e 3 textos de demonstração (inglês, espanhol e português técnico).
-- `src/storage/db.ts` — persistência offline em IndexedDB (`idb`) para biblioteca, vocabulário, cache de consultas e backup JSON.
-- `src/engine/textProcessor.ts` — divisão em parágrafos, detecção heurística de idioma, tokenização Unicode, extração de frase e perfil local de contexto.
-- `src/engine/fileParser.ts` — leitores 100% client-side para `.txt`, `.md`, `.epub` (`jszip` + `DOMParser`) e `.pdf` (`pdfjs-dist` com worker local).
-- `src/services/lookupService.ts` — tradução rápida (Chrome Translator API → MyMemory), dicionário (Free Dictionary / Wiktionary), Wikipédia e TTS (`speechSynthesis`).
-- `src/services/aiService.ts` — análise do contexto do documento e explicação contextual da palavra com suporte a Gemini, Groq, Chrome AI, endpoint customizado e modo gratuito sem chave.
-- `src/components/` — `NavShell.tsx` e `WordInspectorContent.tsx` (reutilizado nos 3 modos: janela flutuante, tela dividida e gaveta inferior mobile).
-- `src/views/` — `LibraryView.tsx`, `ReaderView.tsx`, `VocabularyView.tsx` e `SettingsView.tsx`.
-- `src/styles/` — `theme.css` (Sistema, Claro, Sépia, Escuro, AMOLED) e `app.css` (layout responsivo, safe areas e anchor positioning com fallback).
+- `scripts/generate-icons.ps1` — gera ícones PWA, Android adaptive/round/launcher e splash screens a partir da arte mestre (`assets/icon-master.png`).
+- `src/engine/contextIndex.ts` — extração de capítulos, busca de menções anteriores sem spoilers, busca `Ctrl+F` e recuperador BM25 para o chat.
+- `src/engine/fileParser.ts` — parser PDF v2 (colunas, cabeçalhos, junção entre páginas + blob original), EPUB com capítulos reais, TXT e Markdown.
+- `src/services/lookupService.ts` — tradução rápida, Free Dictionary + Wiktionary (com fallback MediaWiki search), Wikipédia e TTS.
+- `src/services/aiService.ts` — análise automática da obra, explicação adaptada (personagem / jargão / poesia / idioma) e chat contextual com citações.
+- `src/components/PdfOriginalViewer.tsx` — renderização fiel do PDF original com palavras clicáveis.
+- `src/components/DocumentChatDrawer.tsx` — chat integrado ao documento com histórico persistido no IndexedDB.
+- `src/components/WordInspectorContent.tsx` — inspetor com cartão de personagem, menções anteriores expansíveis e atalho para o chat.
+- `src/views/` — `LibraryView.tsx`, `ReaderView.tsx`, `VocabularyView.tsx`, `SettingsView.tsx`.

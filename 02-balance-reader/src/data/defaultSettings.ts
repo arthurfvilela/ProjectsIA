@@ -22,7 +22,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   desktopInspectorMode: 'floating',
   mobileInspectorMode: 'bottom-sheet',
   inspectorSections: DEFAULT_INSPECTOR_ORDER.map((key) => ({ key, enabled: true })),
-  autoLoadContextAi: false,
+  autoLoadContextAi: true,
   aiConfig: {
     provider: 'free-smart',
     apiKey: '',

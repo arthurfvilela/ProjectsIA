@@ -5,16 +5,20 @@ import {
   BookOpenText,
   ExternalLink,
   Globe,
+  History,
   Loader2,
+  MessageSquarePlus,
   RefreshCw,
   Search,
   Sparkles,
+  UserRound,
   Volume2,
   X,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { buildSearchUrl, getLanguageByCode, SEARCH_ENGINES } from '../data/languages';
-import { explainWordInContext, getAiProviderLabel } from '../services/aiService';
+import { findEarlierMentions } from '../engine/contextIndex';
+import { explainWordInContext, findEntityMatch, getAiProviderLabel } from '../services/aiService';
 import {
   fetchDictionaryDefinition,
   fetchWikipediaSummary,
@@ -23,7 +27,9 @@ import {
 } from '../services/lookupService';
 import { buildLookupCacheKey, getLookupCache, putLookupCache } from '../storage/db';
 import type {
+  ChatCitation,
   DictionaryResult,
+  DocumentEntity,
   ReaderDocument,
   WikipediaResult,
   WordLookupResult,
@@ -40,6 +46,8 @@ interface WordInspectorContentProps {
   canExpandRight: boolean;
   onClose: () => void;
   onLookupComplete?: (result: WordLookupResult) => void;
+  onJumpToParagraph?: (paragraphIndex: number) => void;
+  onAskInChat?: (prompt: string) => void;
 }
 
 export function WordInspectorContent({
@@ -52,12 +60,14 @@ export function WordInspectorContent({
   canExpandRight,
   onClose,
   onLookupComplete,
+  onJumpToParagraph,
+  onAskInChat,
 }: WordInspectorContentProps) {
   const { settings, vocabulary, addVocabularyEntry, removeVocabularyEntry, setActiveTab } = useApp();
 
   const targetLanguage = doc.targetLanguageOverride || settings.defaultTargetLanguage;
   const sourceLanguage = doc.sourceLanguage;
-  const sourceLangMeta = getLanguageByCode(sourceLanguage);
+  const isSameLanguage = sourceLanguage === targetLanguage;
   const targetLangMeta = getLanguageByCode(targetLanguage);
   const searchEngineMeta =
     SEARCH_ENGINES.find((e) => e.id === settings.searchEngine) ?? SEARCH_ENGINES[0];
@@ -77,16 +87,18 @@ export function WordInspectorContent({
   const [isLoadingBase, setIsLoadingBase] = useState(true);
   const [isLoadingContext, setIsLoadingContext] = useState(false);
   const [contextError, setContextError] = useState<string | null>(null);
+  const [showMentions, setShowMentions] = useState(false);
 
   const [translation, setTranslation] = useState<string | null>(null);
   const [translationSource, setTranslationSource] = useState<string | undefined>(undefined);
-  const [sameLanguage, setSameLanguage] = useState(false);
   const [dictionary, setDictionary] = useState<DictionaryResult | null>(null);
   const [wikipedia, setWikipedia] = useState<WikipediaResult | null>(null);
   const [contextExplanation, setContextExplanation] = useState<string | null>(null);
   const [contextOrigin, setContextOrigin] = useState<'ai' | 'local' | null>(null);
   const [contextProviderLabel, setContextProviderLabel] = useState<string | undefined>(undefined);
   const [sentenceTranslation, setSentenceTranslation] = useState<string | null>(null);
+  const [earlierMentions, setEarlierMentions] = useState<ChatCitation[]>([]);
+  const [entityMatch, setEntityMatch] = useState<DocumentEntity | null>(null);
 
   const activeCacheKeyRef = useRef(cacheKey);
   activeCacheKeyRef.current = cacheKey;
@@ -111,7 +123,6 @@ export function WordInspectorContent({
       currentTranslation: string | null,
       currentDict: DictionaryResult | null,
       currentWiki: WikipediaResult | null,
-      currentSameLang: boolean,
       currentTransSource?: string,
     ) => {
       const requestedKey = activeCacheKeyRef.current;
@@ -136,6 +147,8 @@ export function WordInspectorContent({
         setContextOrigin(res.origin);
         setContextProviderLabel(res.providerLabel);
         setSentenceTranslation(res.sentenceTranslation);
+        setEarlierMentions(res.earlierMentions);
+        setEntityMatch(res.entityMatch);
 
         const cacheEntry = {
           cacheKey: requestedKey,
@@ -144,13 +157,15 @@ export function WordInspectorContent({
           targetLanguage,
           translation: currentTranslation,
           translationSource: currentTransSource,
-          sameLanguage: currentSameLang,
+          sameLanguage: isSameLanguage,
           dictionary: currentDict,
           wikipedia: currentWiki,
           contextExplanation: res.explanation,
           contextOrigin: res.origin,
           contextProviderLabel: res.providerLabel,
           sentenceTranslation: res.sentenceTranslation,
+          earlierMentions: res.earlierMentions,
+          entityMatch: res.entityMatch,
           updatedAt: Date.now(),
         };
         await putLookupCache(cacheEntry);
@@ -166,22 +181,34 @@ export function WordInspectorContent({
         }
       }
     },
-    [doc, selection.paragraphIndex, selection.term, selection.sentence, sourceLanguage, targetLanguage, settings, onLookupComplete],
+    [
+      doc,
+      selection.paragraphIndex,
+      selection.term,
+      selection.sentence,
+      sourceLanguage,
+      targetLanguage,
+      isSameLanguage,
+      settings,
+      onLookupComplete,
+    ],
   );
 
   useEffect(() => {
     let cancelled = false;
     setIsLoadingBase(true);
     setContextError(null);
+    setShowMentions(false);
     setTranslation(null);
     setTranslationSource(undefined);
-    setSameLanguage(sourceLanguage === targetLanguage);
     setDictionary(null);
     setWikipedia(null);
     setContextExplanation(null);
     setContextOrigin(null);
     setContextProviderLabel(undefined);
     setSentenceTranslation(null);
+    setEarlierMentions(findEarlierMentions(doc, selection.term, selection.paragraphIndex, 4));
+    setEntityMatch(findEntityMatch(doc, selection.term));
 
     async function load() {
       const cached = await getLookupCache(cacheKey);
@@ -190,29 +217,35 @@ export function WordInspectorContent({
       if (cached) {
         setTranslation(cached.translation);
         setTranslationSource(cached.translationSource);
-        setSameLanguage(Boolean(cached.sameLanguage));
         setDictionary(cached.dictionary);
         setWikipedia(cached.wikipedia);
         setContextExplanation(cached.contextExplanation);
         setContextOrigin(cached.contextOrigin);
         setContextProviderLabel(cached.contextProviderLabel);
         setSentenceTranslation(cached.sentenceTranslation ?? null);
+        if (cached.earlierMentions) setEarlierMentions(cached.earlierMentions);
+        if (cached.entityMatch !== undefined) setEntityMatch(cached.entityMatch);
         setIsLoadingBase(false);
         onLookupComplete?.(cached);
 
-        if (!cached.contextExplanation && settings.autoLoadContextAi && isSectionEnabled('contextAi')) {
+        if (
+          !cached.contextExplanation &&
+          (settings.autoLoadContextAi || isSameLanguage) &&
+          isSectionEnabled('contextAi')
+        ) {
           void runContextExplanation(
             cached.translation,
             cached.dictionary,
             cached.wikipedia,
-            Boolean(cached.sameLanguage),
             cached.translationSource,
           );
         }
         return;
       }
 
-      const transPromise = translateText(selection.term, sourceLanguage, targetLanguage);
+      const transPromise = isSameLanguage
+        ? Promise.resolve({ translation: null, source: 'same-language', sameLanguage: true })
+        : translateText(selection.term, sourceLanguage, targetLanguage);
       const dictPromise = isSectionEnabled('definition')
         ? fetchDictionaryDefinition(selection.term, sourceLanguage)
         : Promise.resolve(null);
@@ -222,7 +255,6 @@ export function WordInspectorContent({
 
       setTranslation(transRes.translation);
       setTranslationSource(transRes.source);
-      setSameLanguage(Boolean(transRes.sameLanguage));
       setDictionary(dictRes);
 
       const wikiRes = isSectionEnabled('wikipedia')
@@ -233,6 +265,9 @@ export function WordInspectorContent({
       setWikipedia(wikiRes);
       setIsLoadingBase(false);
 
+      const localMentions = findEarlierMentions(doc, selection.term, selection.paragraphIndex, 4);
+      const localEntity = findEntityMatch(doc, selection.term);
+
       const baseEntry = {
         cacheKey,
         term: selection.term,
@@ -240,24 +275,21 @@ export function WordInspectorContent({
         targetLanguage,
         translation: transRes.translation,
         translationSource: transRes.source,
-        sameLanguage: Boolean(transRes.sameLanguage),
+        sameLanguage: isSameLanguage,
         dictionary: dictRes,
         wikipedia: wikiRes,
         contextExplanation: null,
         contextOrigin: null,
+        earlierMentions: localMentions,
+        entityMatch: localEntity,
         updatedAt: Date.now(),
       };
       await putLookupCache(baseEntry);
       onLookupComplete?.(baseEntry);
 
-      if (settings.autoLoadContextAi && isSectionEnabled('contextAi')) {
-        void runContextExplanation(
-          transRes.translation,
-          dictRes,
-          wikiRes,
-          Boolean(transRes.sameLanguage),
-          transRes.source,
-        );
+      // Auto-load context explanation (always for same-language technical/jargon reading!)
+      if ((settings.autoLoadContextAi || isSameLanguage) && isSectionEnabled('contextAi')) {
+        void runContextExplanation(transRes.translation, dictRes, wikiRes, transRes.source);
       }
     }
 
@@ -265,7 +297,8 @@ export function WordInspectorContent({
     return () => {
       cancelled = true;
     };
-  }, [cacheKey, selection.term, sourceLanguage, targetLanguage, settings.autoLoadContextAi, isSectionEnabled, onLookupComplete, runContextExplanation]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cacheKey]);
 
   const handleToggleSave = async () => {
     if (savedEntry) {
@@ -276,7 +309,7 @@ export function WordInspectorContent({
       documentId: doc.id,
       documentTitle: doc.title,
       term: selection.term,
-      translation: translation ?? (sameLanguage ? '(mesmo idioma)' : '—'),
+      translation: translation ?? entityMatch?.role ?? '—',
       contextExplanation: contextExplanation ?? dictionary?.definitions[0]?.definition ?? '',
       sentence: selection.sentence,
       sourceLanguage,
@@ -287,6 +320,17 @@ export function WordInspectorContent({
   const hasMultiWord = selection.endWordIndex > selection.startWordIndex;
   const showPronunciation = isSectionEnabled('pronunciation');
   const showSaveVocab = isSectionEnabled('saveVocab');
+
+  // For same-language texts (jargons, poetry, characters), promote contextAi to the top instead of showing "same language"
+  const orderedKeys = useMemo(() => {
+    const enabled = settings.inspectorSections.filter((s) => s.enabled).map((s) => s.key);
+    if (!isSameLanguage) return enabled;
+    const withoutTrans = enabled.filter((k) => k !== 'translation');
+    if (withoutTrans.includes('contextAi')) {
+      return ['contextAi', ...withoutTrans.filter((k) => k !== 'contextAi')];
+    }
+    return withoutTrans;
+  }, [settings.inspectorSections, isSameLanguage]);
 
   const renderSection = (key: string) => {
     switch (key) {
@@ -301,20 +345,11 @@ export function WordInspectorContent({
               <div className="inspector-small-note" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <Loader2 size={15} className="spin" /> Consultando tradução...
               </div>
-            ) : sameLanguage ? (
-              <div>
-                <div className="inspector-translation-value" style={{ fontSize: '1rem' }}>
-                  Mesmo idioma ({sourceLangMeta.name})
-                </div>
-                <p className="inspector-small-note" style={{ margin: '4px 0 0' }}>
-                  Modo ideal para textos técnicos ou complexos — use definição e contexto abaixo.
-                </p>
-              </div>
             ) : translation ? (
               <div className="inspector-translation-value">{translation}</div>
             ) : (
               <div className="inspector-small-note">
-                Tradução rápida indisponível (offline ou limite temporário). Use a busca ou Wikipédia abaixo.
+                Tradução rápida indisponível (offline ou limite temporário). Veja a explicação contextual abaixo.
               </div>
             )}
           </section>
@@ -322,14 +357,15 @@ export function WordInspectorContent({
 
       case 'contextAi':
         return (
-          <section key="contextAi" className="inspector-section">
+          <section
+            key="contextAi"
+            className={`inspector-section ${isSameLanguage ? 'is-translation' : ''}`}
+          >
             <div className="inspector-section-head">
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                <Sparkles size={13} /> Definição por Contexto
+                <Sparkles size={13} /> Explicação no Contexto
               </span>
-              {contextOrigin && (
-                <span>{contextOrigin === 'ai' ? 'IA' : 'Grátis'}</span>
-              )}
+              {contextOrigin && <span>{contextOrigin === 'ai' ? 'IA' : 'Local'}</span>}
             </div>
 
             {contextExplanation ? (
@@ -340,15 +376,18 @@ export function WordInspectorContent({
                     Frase: "{sentenceTranslation}"
                   </p>
                 )}
-                <div className="inspector-link-row" style={{ alignItems: 'center', justifyContent: 'space-between' }}>
+                <div
+                  className="inspector-link-row"
+                  style={{ alignItems: 'center', justifyContent: 'space-between' }}
+                >
                   <span className="inspector-small-note">{contextProviderLabel}</span>
-                  <div style={{ display: 'flex', gap: 6 }}>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                     <button
                       type="button"
                       className="btn btn-sm"
                       disabled={isLoadingContext}
                       onClick={() =>
-                        void runContextExplanation(translation, dictionary, wikipedia, sameLanguage, translationSource)
+                        void runContextExplanation(translation, dictionary, wikipedia, translationSource)
                       }
                     >
                       <RefreshCw size={12} className={isLoadingContext ? 'spin' : ''} />
@@ -360,7 +399,7 @@ export function WordInspectorContent({
                         className="btn btn-sm"
                         onClick={() => setActiveTab('settings')}
                       >
-                        Ativar IA grátis
+                        Conectar token grátis
                       </button>
                     )}
                   </div>
@@ -368,20 +407,19 @@ export function WordInspectorContent({
               </>
             ) : isLoadingContext ? (
               <div className="inspector-small-note" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <Loader2 size={14} className="spin" /> Analisando o significado nesta frase...
+                <Loader2 size={14} className="spin" /> Analisando o significado de "{selection.term}" neste trecho...
               </div>
             ) : (
               <>
                 <p className="inspector-small-note" style={{ margin: 0 }}>
-                  Entenda o que <strong>"{selection.term}"</strong> significa exatamente neste trecho do documento (
-                  {getAiProviderLabel(settings.aiConfig)}).
+                  Entenda personagens, jargões técnicos, metáforas ou expressões de <strong>"{selection.term}"</strong> neste trecho ({getAiProviderLabel(settings.aiConfig)}).
                 </p>
                 <button
                   type="button"
                   className="btn btn-primary btn-sm"
                   disabled={isLoadingBase}
                   onClick={() =>
-                    void runContextExplanation(translation, dictionary, wikipedia, sameLanguage, translationSource)
+                    void runContextExplanation(translation, dictionary, wikipedia, translationSource)
                   }
                 >
                   <Sparkles size={14} /> Explicar no contexto
@@ -412,9 +450,7 @@ export function WordInspectorContent({
               </div>
             ) : dictionary && dictionary.definitions.length > 0 ? (
               <div className="definition-list">
-                {dictionary.phonetic && (
-                  <div className="inspector-small-note">{dictionary.phonetic}</div>
-                )}
+                {dictionary.phonetic && <div className="inspector-small-note">{dictionary.phonetic}</div>}
                 {dictionary.definitions.map((def, idx) => (
                   <div key={idx} className="definition-item">
                     <span className="definition-pos">{def.partOfSpeech}</span>
@@ -425,8 +461,7 @@ export function WordInspectorContent({
               </div>
             ) : (
               <p className="inspector-small-note" style={{ margin: 0 }}>
-                Nenhuma definição exata de dicionário encontrada para "{selection.term}".
-                {!hasMultiWord && ' Experimente usar o botão de contexto ou Wikipédia.'}
+                Sem verbete exato no dicionário para "{selection.term}". Use a explicação contextual ou o Chat com IA.
               </p>
             )}
           </section>
@@ -519,31 +554,33 @@ export function WordInspectorContent({
       <div className="inspector-header">
         <div className="inspector-term-group">
           <div className="inspector-term">{selection.term}</div>
-          <div className="inspector-expand-row">
-            <button
-              type="button"
-              className="expand-btn"
-              disabled={!canExpandLeft}
-              onClick={onExpandLeft}
-              title="Incluir palavra anterior para formar expressão"
-            >
-              ← expandir
-            </button>
-            <button
-              type="button"
-              className="expand-btn"
-              disabled={!canExpandRight}
-              onClick={onExpandRight}
-              title="Incluir próxima palavra para formar expressão"
-            >
-              expandir →
-            </button>
-            {hasMultiWord && (
-              <button type="button" className="expand-btn" onClick={onShrinkRange}>
-                limpar
+          {!selection.fromPdfOriginal && (
+            <div className="inspector-expand-row">
+              <button
+                type="button"
+                className="expand-btn"
+                disabled={!canExpandLeft}
+                onClick={onExpandLeft}
+                title="Incluir palavra anterior para formar expressão"
+              >
+                ← expandir
               </button>
-            )}
-          </div>
+              <button
+                type="button"
+                className="expand-btn"
+                disabled={!canExpandRight}
+                onClick={onExpandRight}
+                title="Incluir próxima palavra para formar expressão"
+              >
+                expandir →
+              </button>
+              {hasMultiWord && (
+                <button type="button" className="expand-btn" onClick={onShrinkRange}>
+                  limpar
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="inspector-header-actions">
@@ -581,9 +618,71 @@ export function WordInspectorContent({
         </div>
       </div>
 
-      {settings.inspectorSections
-        .filter((s) => s.enabled)
-        .map((s) => renderSection(s.key))}
+      {/* Character / Entity memory card */}
+      {entityMatch && (
+        <div className="entity-card">
+          <div className="entity-card-head">
+            <UserRound size={14} />
+            <strong>{entityMatch.name}</strong>
+            <span className="entity-role">{entityMatch.role}</span>
+          </div>
+          <p className="inspector-small-note" style={{ margin: 0, color: 'var(--text-primary)' }}>
+            {entityMatch.details}
+          </p>
+        </div>
+      )}
+
+      {orderedKeys.map((key) => renderSection(key))}
+
+      {/* Earlier mentions in the book (spoiler-free) */}
+      {earlierMentions.length > 0 && !selection.fromPdfOriginal && (
+        <section className="inspector-section">
+          <button
+            type="button"
+            className="mentions-toggle-btn"
+            onClick={() => setShowMentions((prev) => !prev)}
+          >
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <History size={13} /> Apareceu antes neste texto ({earlierMentions.length})
+            </span>
+            <span>{showMentions ? 'ocultar' : 'ver trechos'}</span>
+          </button>
+
+          {showMentions && (
+            <div className="mentions-list">
+              {earlierMentions.map((m, idx) => (
+                <button
+                  key={`${m.paragraphIndex}-${idx}`}
+                  type="button"
+                  className="citation-chip"
+                  onClick={() => {
+                    onJumpToParagraph?.(m.paragraphIndex);
+                    onClose();
+                  }}
+                >
+                  <strong>§{m.paragraphIndex + 1}</strong> "{m.excerpt}"
+                </button>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Ask AI Chat shortcut */}
+      {onAskInChat && (
+        <button
+          type="button"
+          className="btn btn-sm"
+          style={{ width: '100%' }}
+          onClick={() =>
+            onAskInChat(
+              `Explique melhor "${selection.term}" no contexto desta frase e da obra: "${selection.sentence.slice(0, 140)}"`,
+            )
+          }
+        >
+          <MessageSquarePlus size={14} /> Aprofundar no Chat com IA
+        </button>
+      )}
     </div>
   );
 }

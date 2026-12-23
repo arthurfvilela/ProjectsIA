@@ -1,7 +1,8 @@
 import JSZip from 'jszip';
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import type { DocumentFormat, DocumentParagraph } from '../types/models';
+import type { DocumentChapter, DocumentFormat, DocumentParagraph } from '../types/models';
+import { extractChaptersFromParagraphs } from './contextIndex';
 import { splitIntoParagraphs } from './textProcessor';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -11,6 +12,8 @@ export interface ParsedFileResult {
   author?: string;
   format: DocumentFormat;
   paragraphs: DocumentParagraph[];
+  chapters: DocumentChapter[];
+  originalBuffer?: ArrayBuffer;
 }
 
 function stripExtension(fileName: string): string {
@@ -88,6 +91,7 @@ async function parseEpubFile(file: File): Promise<ParsedFileResult> {
   });
 
   const paragraphs: DocumentParagraph[] = [];
+  const chapters: DocumentChapter[] = [];
   let pIndex = 0;
 
   for (const idref of spineIds) {
@@ -101,8 +105,8 @@ async function parseEpubFile(file: File): Promise<ParsedFileResult> {
     const htmlText = await chapterZip.async('text');
     const chapterDoc = parser.parseFromString(htmlText, 'text/html');
     const chapterTitle = chapterDoc.querySelector('h1, h2, title')?.textContent?.trim();
+    const startPIndex = pIndex;
 
-    // Remove non-readable elements
     chapterDoc.querySelectorAll('script, style, nav, svg').forEach((el) => el.remove());
 
     const blocks = chapterDoc.body?.querySelectorAll('h1, h2, h3, h4, p, blockquote, li');
@@ -126,24 +130,168 @@ async function parseEpubFile(file: File): Promise<ParsedFileResult> {
       paragraphs.push(...parsedFallback);
       pIndex += parsedFallback.length;
     }
+
+    if (pIndex > startPIndex && chapterTitle) {
+      chapters.push({
+        id: `epub-ch-${startPIndex}`,
+        title: chapterTitle.length > 76 ? `${chapterTitle.slice(0, 75).trimEnd()}…` : chapterTitle,
+        paragraphIndex: startPIndex,
+        level: 1,
+      });
+    }
   }
 
   if (paragraphs.length === 0) {
     throw new Error('Não foi possível extrair texto legível deste arquivo EPUB.');
   }
 
-  return { title, author, format: 'epub', paragraphs };
+  return {
+    title,
+    author,
+    format: 'epub',
+    paragraphs,
+    chapters: chapters.length > 0 ? chapters : extractChaptersFromParagraphs(paragraphs),
+  };
 }
 
 interface PdfTextItem {
   str?: string;
   transform?: number[];
+  width?: number;
+  height?: number;
   hasEOL?: boolean;
 }
 
+interface PdfRun {
+  text: string;
+  x: number;
+  right: number;
+  y: number;
+  fontSize: number;
+}
+
+interface PdfLine {
+  y: number;
+  x: number;
+  fontSize: number;
+  text: string;
+}
+
+function median(values: number[]): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid];
+}
+
+function groupRunsIntoLines(runs: PdfRun[]): PdfLine[] {
+  if (runs.length === 0) return [];
+  const sorted = [...runs].sort((a, b) => b.y - a.y || a.x - b.x);
+  const rawLines: PdfRun[][] = [];
+
+  for (const run of sorted) {
+    const lastLine = rawLines[rawLines.length - 1];
+    if (!lastLine) {
+      rawLines.push([run]);
+      continue;
+    }
+    const lineY = lastLine[0].y;
+    const tol = Math.max(3, Math.max(lastLine[0].fontSize, run.fontSize) * 0.45);
+    if (Math.abs(run.y - lineY) <= tol) {
+      lastLine.push(run);
+    } else {
+      rawLines.push([run]);
+    }
+  }
+
+  return rawLines
+    .map((group) => {
+      group.sort((a, b) => a.x - b.x);
+      let text = '';
+      let prevRight: number | null = null;
+      const fontSizes: number[] = [];
+
+      for (const r of group) {
+        const piece = r.text;
+        if (!piece) continue;
+        fontSizes.push(r.fontSize);
+
+        if (prevRight !== null) {
+          const gap = r.x - prevRight;
+          const needsSpace = gap > r.fontSize * 0.18 && !text.endsWith(' ') && !piece.startsWith(' ');
+          if (needsSpace) text += ' ';
+        }
+        text += piece;
+        prevRight = Math.max(r.right, r.x + Math.max(0, r.fontSize * piece.length * 0.35));
+      }
+
+      return {
+        y: group[0].y,
+        x: group[0].x,
+        fontSize: median(fontSizes) || group[0].fontSize || 11,
+        text: text.replace(/\s+/g, ' ').trim(),
+      };
+    })
+    .filter((line) => line.text.length > 0);
+}
+
+function splitTwoColumns(runs: PdfRun[], pageWidth: number): { left: PdfRun[]; right: PdfRun[]; isTwoCol: boolean } {
+  if (runs.length < 20 || pageWidth <= 0) {
+    return { left: runs, right: [], isTwoCol: false };
+  }
+
+  const center = pageWidth * 0.5;
+  const bandMin = pageWidth * 0.42;
+  const bandMax = pageWidth * 0.58;
+
+  const leftRuns: PdfRun[] = [];
+  const rightRuns: PdfRun[] = [];
+  let crossingCenter = 0;
+
+  for (const r of runs) {
+    const mid = (r.x + r.right) / 2;
+    if (r.x < bandMin && r.right > bandMax) {
+      crossingCenter += 1;
+    } else if (mid < center) {
+      leftRuns.push(r);
+    } else {
+      rightRuns.push(r);
+    }
+  }
+
+  // Must have balanced populations and very few wide lines crossing center
+  if (leftRuns.length < 8 || rightRuns.length < 8 || crossingCenter > runs.length * 0.08) {
+    return { left: runs, right: [], isTwoCol: false };
+  }
+
+  // Verify at least 4 distinct vertical rows contain text on both sides
+  const leftRows = new Set(leftRuns.map((r) => Math.round(r.y / 12)));
+  const rightRows = new Set(rightRuns.map((r) => Math.round(r.y / 12)));
+  let sharedRows = 0;
+  leftRows.forEach((row) => {
+    if (rightRows.has(row) || rightRows.has(row - 1) || rightRows.has(row + 1)) {
+      sharedRows += 1;
+    }
+  });
+
+  if (sharedRows < 4) {
+    return { left: runs, right: [], isTwoCol: false };
+  }
+
+  return { left: leftRuns, right: rightRuns, isTwoCol: true };
+}
+
+function isPageNumberLine(text: string): boolean {
+  const clean = text.trim();
+  return /^(\d{1,5}|-\s*\d{1,5}\s*-|p[aá]g(?:ina)?\.?\s*\d{1,5})$/i.test(clean);
+}
+
 async function parsePdfFile(file: File): Promise<ParsedFileResult> {
-  const buffer = await file.arrayBuffer();
-  const loadingTask = pdfjsLib.getDocument({ data: buffer });
+  const rawBuffer = await file.arrayBuffer();
+  // Preserve an independent copy before PDF.js worker transfers/detaches its buffer
+  const preservedBuffer = rawBuffer.slice(0);
+
+  const loadingTask = pdfjsLib.getDocument({ data: rawBuffer });
   const pdf = await loadingTask.promise;
 
   let title = stripExtension(file.name);
@@ -162,88 +310,168 @@ async function parsePdfFile(file: File): Promise<ParsedFileResult> {
     // Ignore metadata read issues
   }
 
-  const pageBlocks: string[] = [];
+  const allPageLines: Array<{ pageHeight: number; lines: PdfLine[] }> = [];
+  const globalFontSizes: number[] = [];
+  const edgeLineCounts = new Map<string, number>();
 
   for (let pageNum = 1; pageNum <= pdf.numPages; pageNum += 1) {
     const page = await pdf.getPage(pageNum);
+    const viewport = page.getViewport({ scale: 1 });
     const content = await page.getTextContent();
     const items = content.items as PdfTextItem[];
 
-    const lines: Array<{ y: number; text: string }> = [];
-    let currentLine = '';
-    let lastY: number | null = null;
-
+    const runs: PdfRun[] = [];
     for (const item of items) {
-      const text = item.str ?? '';
-      if (!text && !item.hasEOL) continue;
-
-      const y = Array.isArray(item.transform) ? item.transform[5] : null;
-      const changedLine = lastY !== null && y !== null && Math.abs(y - lastY) > 4;
-
-      if (changedLine && currentLine.trim()) {
-        lines.push({ y: lastY ?? 0, text: currentLine.trim() });
-        currentLine = '';
-      }
-
-      if (currentLine && text && !currentLine.endsWith(' ') && !text.startsWith(' ')) {
-        currentLine += ' ';
-      }
-      currentLine += text;
-
-      if (item.hasEOL && currentLine.trim()) {
-        lines.push({ y: y ?? lastY ?? 0, text: currentLine.trim() });
-        currentLine = '';
-        lastY = null;
-      } else {
-        lastY = y;
-      }
+      const text = (item.str ?? '').replace(/\u00a0/g, ' ');
+      if (!text.trim()) continue;
+      const tr = Array.isArray(item.transform) ? item.transform : [1, 0, 0, 1, 0, 0];
+      const fontSize = Math.max(6, Math.hypot(tr[0] || 0, tr[1] || 0) || Math.abs(tr[3] || 0) || item.height || 11);
+      const x = tr[4] || 0;
+      const y = tr[5] || 0;
+      const width = item.width && item.width > 0 ? item.width : text.length * fontSize * 0.45;
+      runs.push({ text, x, right: x + width, y, fontSize });
+      globalFontSizes.push(fontSize);
     }
 
-    if (currentLine.trim()) {
-      lines.push({ y: lastY ?? 0, text: currentLine.trim() });
-    }
+    const colSplit = splitTwoColumns(runs, viewport.width);
+    const pageLines = colSplit.isTwoCol
+      ? [...groupRunsIntoLines(colSplit.left), ...groupRunsIntoLines(colSplit.right)]
+      : groupRunsIntoLines(runs);
 
-    // Group lines into paragraphs using vertical spacing
-    const paragraphsOnPage: string[] = [];
-    let activeParagraph = '';
-
-    for (let i = 0; i < lines.length; i += 1) {
-      const line = lines[i];
-      const prevLine = i > 0 ? lines[i - 1] : null;
-      const gap = prevLine ? Math.abs(prevLine.y - line.y) : 0;
-      const prevEndsSentence = prevLine ? /[.!?:”"»]$/.test(prevLine.text) : false;
-
-      const shouldBreak =
-        Boolean(activeParagraph) && (gap > 20 || (gap > 14 && prevEndsSentence));
-
-      if (shouldBreak) {
-        paragraphsOnPage.push(activeParagraph.trim());
-        activeParagraph = line.text;
-      } else if (activeParagraph.endsWith('-')) {
-        activeParagraph = `${activeParagraph.slice(0, -1)}${line.text}`;
-      } else {
-        activeParagraph = activeParagraph ? `${activeParagraph} ${line.text}` : line.text;
+    // Track repeated header/footer candidates
+    if (pdf.numPages >= 3) {
+      const seenOnPage = new Set<string>();
+      for (const line of pageLines) {
+        const isTopOrBottom = line.y > viewport.height * 0.91 || line.y < viewport.height * 0.09;
+        if (!isTopOrBottom) continue;
+        const key = line.text.toLowerCase();
+        if (!seenOnPage.has(key)) {
+          seenOnPage.add(key);
+          edgeLineCounts.set(key, (edgeLineCounts.get(key) ?? 0) + 1);
+        }
       }
     }
 
-    if (activeParagraph.trim()) {
-      paragraphsOnPage.push(activeParagraph.trim());
-    }
-
-    if (paragraphsOnPage.length > 0) {
-      pageBlocks.push(paragraphsOnPage.join('\n\n'));
-    }
+    allPageLines.push({ pageHeight: viewport.height, lines: pageLines });
   }
 
-  const combined = pageBlocks.join('\n\n').trim();
-  if (!combined) {
+  const bodyFontSize = median(globalFontSizes) || 11;
+  const repeatThreshold = Math.max(2, Math.ceil(pdf.numPages * 0.3));
+
+  const paragraphs: DocumentParagraph[] = [];
+  let pIndex = 0;
+
+  for (const { pageHeight, lines } of allPageLines) {
+    const cleanLines = lines.filter((line) => {
+      if (pdf.numPages >= 3) {
+        const isEdge = line.y > pageHeight * 0.91 || line.y < pageHeight * 0.09;
+        if (isEdge) {
+          if (isPageNumberLine(line.text)) return false;
+          if ((edgeLineCounts.get(line.text.toLowerCase()) ?? 0) >= repeatThreshold) return false;
+        }
+      } else if (isPageNumberLine(line.text) && line.y < pageHeight * 0.09) {
+        return false;
+      }
+      return true;
+    });
+
+    if (cleanLines.length === 0) continue;
+
+    // Estimate median line step within this page
+    const gaps: number[] = [];
+    for (let i = 1; i < cleanLines.length; i += 1) {
+      const diff = cleanLines[i - 1].y - cleanLines[i].y;
+      if (diff > 2 && diff < bodyFontSize * 3.5) {
+        gaps.push(diff);
+      }
+    }
+    const medianLineStep = median(gaps) || bodyFontSize * 1.25;
+
+    let activeText = '';
+    let activeIsHeading = false;
+
+    const flush = () => {
+      const trimmed = activeText.replace(/\s+/g, ' ').trim();
+      if (!trimmed) {
+        activeText = '';
+        activeIsHeading = false;
+        return;
+      }
+
+      // Stitch cross-page broken sentences smoothly
+      const prev = paragraphs[paragraphs.length - 1];
+      if (
+        prev &&
+        !prev.isHeading &&
+        !activeIsHeading &&
+        !/[.!?:”"»)]$/.test(prev.text) &&
+        /^[a-záéíóúâêôãõçñ]/.test(trimmed)
+      ) {
+        if (prev.text.endsWith('-')) {
+          prev.text = `${prev.text.slice(0, -1)}${trimmed}`;
+        } else {
+          prev.text = `${prev.text} ${trimmed}`;
+        }
+      } else {
+        paragraphs.push({
+          id: `pdf-p-${pIndex}`,
+          index: pIndex,
+          text: trimmed,
+          isHeading: activeIsHeading,
+        });
+        pIndex += 1;
+      }
+
+      activeText = '';
+      activeIsHeading = false;
+    };
+
+    for (let i = 0; i < cleanLines.length; i += 1) {
+      const line = cleanLines[i];
+      const prevLine = i > 0 ? cleanLines[i - 1] : null;
+      const lineIsHeading = line.fontSize >= bodyFontSize * 1.18 && line.text.length <= 110;
+      const gap = prevLine ? Math.abs(prevLine.y - line.y) : 0;
+      const jumpedColumn = prevLine ? line.y > prevLine.y + medianLineStep * 1.5 : false;
+      const prevEndedSentence = prevLine ? /[.!?:”"»]$/.test(prevLine.text) : false;
+
+      const shouldBreak =
+        Boolean(activeText) &&
+        (jumpedColumn ||
+          lineIsHeading !== activeIsHeading ||
+          gap > medianLineStep * 1.38 ||
+          (gap > medianLineStep * 1.15 && prevEndedSentence));
+
+      if (shouldBreak) {
+        flush();
+      }
+
+      if (!activeText) {
+        activeText = line.text;
+        activeIsHeading = lineIsHeading;
+      } else if (activeText.endsWith('-') && /^\p{Ll}/u.test(line.text)) {
+        activeText = `${activeText.slice(0, -1)}${line.text}`;
+      } else {
+        activeText = `${activeText} ${line.text}`;
+      }
+    }
+
+    flush();
+  }
+
+  if (paragraphs.length === 0) {
     throw new Error(
       'Este PDF parece ser escaneado (apenas imagens, sem texto selecionável). Experimente converter com OCR ou usar TXT/EPUB.',
     );
   }
 
-  const paragraphs = splitIntoParagraphs(combined, 'pdf-p');
-  return { title, author, format: 'pdf', paragraphs };
+  return {
+    title,
+    author,
+    format: 'pdf',
+    paragraphs,
+    chapters: extractChaptersFromParagraphs(paragraphs),
+    originalBuffer: preservedBuffer,
+  };
 }
 
 export async function parseUploadedFile(file: File): Promise<ParsedFileResult> {
@@ -268,6 +496,7 @@ export async function parseUploadedFile(file: File): Promise<ParsedFileResult> {
       title: firstHeading || stripExtension(file.name),
       format: 'md',
       paragraphs,
+      chapters: extractChaptersFromParagraphs(paragraphs),
     };
   }
 
@@ -281,6 +510,7 @@ export async function parseUploadedFile(file: File): Promise<ParsedFileResult> {
       title: stripExtension(file.name),
       format: 'txt',
       paragraphs,
+      chapters: extractChaptersFromParagraphs(paragraphs),
     };
   }
 

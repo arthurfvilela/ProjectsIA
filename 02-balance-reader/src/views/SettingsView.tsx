@@ -3,8 +3,12 @@ import {
   ArrowDown,
   ArrowUp,
   CheckCircle2,
+  ClipboardPaste,
   Download,
   ExternalLink,
+  Eye,
+  EyeOff,
+  HelpCircle,
   Loader2,
   Sparkles,
   Trash2,
@@ -20,12 +24,84 @@ import {
 import { testAiConnection } from '../services/aiService';
 import type { AiProviderMode, BackupPayload, FontFamily, ReadingTheme } from '../types/models';
 
-const THEME_OPTIONS: Array<{ id: ReadingTheme; label: string; sampleBg: string; sampleFg: string }> = [
-  { id: 'system', label: 'Sistema', sampleBg: 'linear-gradient(135deg, #f8f7f4 50%, #0f141b 50%)', sampleFg: '#10b981' },
-  { id: 'light', label: 'Claro', sampleBg: '#fcfbf8', sampleFg: '#1a1d21' },
-  { id: 'sepia', label: 'Sépia', sampleBg: '#f5ebd8', sampleFg: '#33271a' },
-  { id: 'dark', label: 'Escuro', sampleBg: '#121820', sampleFg: '#eef2f6' },
-  { id: 'amoled', label: 'AMOLED', sampleBg: '#000000', sampleFg: '#f2f4f7' },
+const THEME_OPTIONS: Array<{ id: ReadingTheme; label: string; sampleBg: string }> = [
+  { id: 'system', label: 'Sistema', sampleBg: 'linear-gradient(135deg, #f8f7f4 50%, #0f141b 50%)' },
+  { id: 'light', label: 'Claro', sampleBg: '#fcfbf8' },
+  { id: 'sepia', label: 'Sépia', sampleBg: '#f5ebd8' },
+  { id: 'dark', label: 'Escuro', sampleBg: '#121820' },
+  { id: 'amoled', label: 'AMOLED', sampleBg: '#000000' },
+];
+
+const AI_PROVIDER_CARDS: Array<{
+  id: AiProviderMode;
+  title: string;
+  badge: string;
+  desc: string;
+  tokenUrl?: string;
+  tokenCta?: string;
+  steps?: string[];
+  defaultModel?: string;
+}> = [
+  {
+    id: 'free-smart',
+    title: 'Gratuito sem token',
+    badge: 'Padrão',
+    desc: 'Funciona na hora com tradução da frase, dicionário, busca no texto e menções anteriores.',
+  },
+  {
+    id: 'gemini',
+    title: 'Google Gemini',
+    badge: 'Recomendado · Grátis',
+    desc: 'Melhor entendimento de livros, personagens, poesia e jargões técnicos em português.',
+    tokenUrl: 'https://aistudio.google.com/apikey',
+    tokenCta: 'Pegar token grátis no Google AI Studio',
+    steps: [
+      'Clique no botão abaixo e entre com sua conta Google.',
+      'Toque em "Create API key" (Criar chave de API).',
+      'Copie o código gerado e cole no campo abaixo.',
+    ],
+    defaultModel: 'gemini-2.5-flash',
+  },
+  {
+    id: 'groq',
+    title: 'Groq (Llama 3.3)',
+    badge: 'Ultrarrápido · Grátis',
+    desc: 'Ótima opção gratuita e muito rápida para consultas rápidas durante a leitura.',
+    tokenUrl: 'https://console.groq.com/keys',
+    tokenCta: 'Pegar token grátis na Groq',
+    steps: [
+      'Clique no botão abaixo e faça login (Google ou GitHub).',
+      'Clique em "Create API Key" e dê um nome (ex.: BalanceReader).',
+      'Copie a chave e cole no campo abaixo.',
+    ],
+    defaultModel: 'llama-3.3-70b-versatile',
+  },
+  {
+    id: 'openrouter',
+    title: 'OpenRouter',
+    badge: 'Modelos grátis',
+    desc: 'Permite usar vários modelos gratuitos diferentes com uma única conta.',
+    tokenUrl: 'https://openrouter.ai/keys',
+    tokenCta: 'Pegar token grátis no OpenRouter',
+    steps: [
+      'Abra o link abaixo e crie sua conta gratuita.',
+      'Gere uma chave em "Create Key".',
+      'Cole o código gerado abaixo.',
+    ],
+    defaultModel: 'google/gemini-2.0-flash-exp:free',
+  },
+  {
+    id: 'chrome-ai',
+    title: 'Chrome AI Local',
+    badge: 'No aparelho',
+    desc: 'Usa o modelo Gemini Nano embutido no navegador Chrome quando disponível.',
+  },
+  {
+    id: 'openai-compatible',
+    title: 'Endpoint Customizado',
+    badge: 'Avançado',
+    desc: 'Para conectar Ollama local ou seu próprio proxy Cloudflare/Vercel.',
+  },
 ];
 
 export function SettingsView() {
@@ -35,6 +111,8 @@ export function SettingsView() {
   const [testingAi, setTestingAi] = useState(false);
   const [aiStatus, setAiStatus] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [dataStatus, setDataStatus] = useState<string | null>(null);
+  const [showTokenHelp, setShowTokenHelp] = useState(false);
+  const [showTokenValue, setShowTokenValue] = useState(false);
 
   const moveInspectorItem = (index: number, direction: -1 | 1) => {
     const targetIdx = index + direction;
@@ -57,20 +135,33 @@ export function SettingsView() {
   };
 
   const handleProviderChange = (provider: AiProviderMode) => {
-    const defaultModel =
-      provider === 'gemini'
-        ? 'gemini-2.5-flash'
-        : provider === 'groq'
-          ? 'llama-3.3-70b-versatile'
-          : settings.aiConfig.model;
+    const card = AI_PROVIDER_CARDS.find((c) => c.id === provider);
     void updateSettings((prev) => ({
       ...prev,
       aiConfig: {
         ...prev.aiConfig,
         provider,
-        model: defaultModel,
+        model: card?.defaultModel ?? prev.aiConfig.model,
       },
     }));
+    setAiStatus(null);
+  };
+
+  const handlePasteToken = async () => {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text.trim()) {
+        void updateSettings((prev) => ({
+          ...prev,
+          aiConfig: { ...prev.aiConfig, apiKey: text.trim() },
+        }));
+      }
+    } catch {
+      setAiStatus({
+        kind: 'err',
+        text: 'Não foi possível ler a área de transferência automaticamente — cole manualmente no campo.',
+      });
+    }
   };
 
   const handleTestAi = async () => {
@@ -115,6 +206,13 @@ export function SettingsView() {
     }
   };
 
+  const selectedProviderCard = AI_PROVIDER_CARDS.find((c) => c.id === settings.aiConfig.provider);
+  const needsToken =
+    settings.aiConfig.provider === 'gemini' ||
+    settings.aiConfig.provider === 'groq' ||
+    settings.aiConfig.provider === 'openrouter' ||
+    settings.aiConfig.provider === 'openai-compatible';
+
   const fontPreviewClass =
     settings.fontFamily === 'sans'
       ? 'reader-font-sans'
@@ -136,7 +234,200 @@ export function SettingsView() {
       </div>
 
       <div className="settings-grid">
-        {/* 1. Idioma Padrão */}
+        {/* 1. Inteligência Artificial (Onboarding amigável para leigos) */}
+        <section className="settings-card">
+          <div className="settings-card-header">
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+              <h2 style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                <Sparkles size={18} style={{ color: 'var(--accent)' }} />
+                Inteligência Artificial (Opções Gratuitas)
+              </h2>
+              <button
+                type="button"
+                className={`info-help-btn ${showTokenHelp ? 'is-active' : ''}`}
+                aria-expanded={showTokenHelp}
+                onClick={() => setShowTokenHelp((prev) => !prev)}
+                title="O que é um token de IA?"
+              >
+                <HelpCircle size={16} /> O que é token?
+              </button>
+            </div>
+            <p>
+              Com um token gratuito conectado, o app lê o arquivo assim que você sobe, lembra de personagens e responde no Chat sobre o livro.
+            </p>
+          </div>
+
+          {showTokenHelp && (
+            <div className="token-help-box">
+              <h3>O que é um Token (Chave de API) e para que serve?</h3>
+              <p>
+                Pense no <strong>token</strong> como um “crachá pessoal” gratuito que permite ao BalanceReader conversar diretamente com a IA do Google (Gemini), Groq ou OpenRouter sem você pagar nada e sem depender de servidor nosso.
+              </p>
+              <ul>
+                <li><strong>É gratuito?</strong> Sim! Os três provedores recomendados oferecem cota gratuita diária mais que suficiente para leitura pessoal.</li>
+                <li><strong>É seguro?</strong> Seu token fica salvo <em>apenas</em> na memória do seu próprio celular/navegador e não é compartilhado com ninguém.</li>
+                <li><strong>Posso trocar ou remover quando quiser?</strong> Sim, a qualquer momento aqui nesta tela.</li>
+              </ul>
+            </div>
+          )}
+
+          <div className="provider-cards-grid">
+            {AI_PROVIDER_CARDS.map((card) => {
+              const active = settings.aiConfig.provider === card.id;
+              return (
+                <button
+                  key={card.id}
+                  type="button"
+                  className={`provider-card ${active ? 'is-active' : ''}`}
+                  onClick={() => handleProviderChange(card.id)}
+                >
+                  <div className="provider-card-top">
+                    <strong>{card.title}</strong>
+                    <span className="provider-badge">{card.badge}</span>
+                  </div>
+                  <p>{card.desc}</p>
+                </button>
+              );
+            })}
+          </div>
+
+          {selectedProviderCard?.tokenUrl && (
+            <div className="token-guide-card">
+              <div className="token-guide-steps">
+                <strong>Como pegar seu token grátis em 30 segundos:</strong>
+                <ol>
+                  {(selectedProviderCard.steps ?? []).map((step, i) => (
+                    <li key={i}>{step}</li>
+                  ))}
+                </ol>
+              </div>
+              <a
+                href={selectedProviderCard.tokenUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="btn btn-primary"
+              >
+                {selectedProviderCard.tokenCta} <ExternalLink size={15} />
+              </a>
+            </div>
+          )}
+
+          {settings.aiConfig.provider === 'openai-compatible' && (
+            <div className="field-group">
+              <label className="field-label" htmlFor="ai-endpoint">
+                URL base compatível com OpenAI
+              </label>
+              <input
+                id="ai-endpoint"
+                type="url"
+                className="input"
+                placeholder="https://seu-worker.workers.dev/v1 ou http://localhost:11434/v1"
+                value={settings.aiConfig.customEndpoint}
+                onChange={(e) =>
+                  void updateSettings((prev) => ({
+                    ...prev,
+                    aiConfig: { ...prev.aiConfig, customEndpoint: e.target.value },
+                  }))
+                }
+              />
+            </div>
+          )}
+
+          {needsToken && (
+            <div className="settings-row">
+              <div className="field-group">
+                <label className="field-label" htmlFor="ai-key">
+                  Seu Token / Chave de API (salvo só neste aparelho)
+                </label>
+                <div className="token-input-row">
+                  <input
+                    id="ai-key"
+                    type={showTokenValue ? 'text' : 'password'}
+                    className="input"
+                    placeholder="Cole seu token aqui..."
+                    value={settings.aiConfig.apiKey}
+                    onChange={(e) =>
+                      void updateSettings((prev) => ({
+                        ...prev,
+                        aiConfig: { ...prev.aiConfig, apiKey: e.target.value },
+                      }))
+                    }
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    title="Colar da área de transferência"
+                    onClick={() => void handlePasteToken()}
+                  >
+                    <ClipboardPaste size={15} />
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    title={showTokenValue ? 'Ocultar token' : 'Mostrar token'}
+                    onClick={() => setShowTokenValue((v) => !v)}
+                  >
+                    {showTokenValue ? <EyeOff size={15} /> : <Eye size={15} />}
+                  </button>
+                </div>
+              </div>
+
+              <div className="field-group">
+                <label className="field-label" htmlFor="ai-model">
+                  Modelo (opcional)
+                </label>
+                <input
+                  id="ai-model"
+                  type="text"
+                  className="input"
+                  value={settings.aiConfig.model}
+                  onChange={(e) =>
+                    void updateSettings((prev) => ({
+                      ...prev,
+                      aiConfig: { ...prev.aiConfig, model: e.target.value },
+                    }))
+                  }
+                />
+              </div>
+            </div>
+          )}
+
+          <label className="toggle-line" style={{ cursor: 'pointer' }}>
+            <div>
+              <div className="field-label">Explicar automaticamente ao clicar na palavra</div>
+              <div className="field-hint">
+                Recomendado para ler textos técnicos, poesia e livros com muitos personagens.
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={settings.autoLoadContextAi}
+              onChange={(e) => void updateSettings({ autoLoadContextAi: e.target.checked })}
+            />
+          </label>
+
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center' }}>
+            <button
+              type="button"
+              className="btn"
+              disabled={testingAi}
+              onClick={() => void handleTestAi()}
+            >
+              {testingAi ? <Loader2 size={15} className="spin" /> : <CheckCircle2 size={15} />}
+              Testar conexão de IA
+            </button>
+            {aiStatus && (
+              <span
+                className="field-hint"
+                style={{ color: aiStatus.kind === 'ok' ? 'var(--accent)' : 'var(--danger)' }}
+              >
+                {aiStatus.text}
+              </span>
+            )}
+          </div>
+        </section>
+
+        {/* 2. Idioma Padrão */}
         <section className="settings-card">
           <div className="settings-card-header">
             <h2>Idioma Materno Padrão</h2>
@@ -162,7 +453,7 @@ export function SettingsView() {
           </div>
         </section>
 
-        {/* 2. Aparência & Tipografia */}
+        {/* 3. Aparência & Tipografia */}
         <section className="settings-card">
           <div className="settings-card-header">
             <h2>Aparência e Leitura</h2>
@@ -286,7 +577,7 @@ export function SettingsView() {
           </div>
         </section>
 
-        {/* 3. Menu ao Clicar na Palavra */}
+        {/* 4. Menu ao Clicar na Palavra */}
         <section className="settings-card">
           <div className="settings-card-header">
             <h2>Menu ao Clicar na Palavra</h2>
@@ -402,161 +693,6 @@ export function SettingsView() {
           </div>
         </section>
 
-        {/* 4. Inteligência Artificial */}
-        <section className="settings-card">
-          <div className="settings-card-header">
-            <h2 style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-              <Sparkles size={18} style={{ color: 'var(--accent)' }} />
-              Inteligência Artificial (Opções Gratuitas)
-            </h2>
-            <p>
-              Por padrão o app funciona 100% grátis sem chave. Para explicações contextuais profundas, conecte uma chave gratuita do Gemini ou Groq.
-            </p>
-          </div>
-
-          <div className="settings-row">
-            <div className="field-group">
-              <label className="field-label" htmlFor="ai-provider">
-                Provedor
-              </label>
-              <select
-                id="ai-provider"
-                className="select"
-                value={settings.aiConfig.provider}
-                onChange={(e) => handleProviderChange(e.target.value as AiProviderMode)}
-              >
-                <option value="free-smart">Gratuito sem chave (tradução de frase + dicionário)</option>
-                <option value="gemini">Google Gemini (Chave gratuita — Recomendado)</option>
-                <option value="groq">Groq / Llama 3.3 (Chave gratuita e rápida)</option>
-                <option value="chrome-ai">Chrome AI Local (Gemini Nano no navegador)</option>
-                <option value="openai-compatible">Endpoint customizado (Proxy / Ollama)</option>
-              </select>
-            </div>
-
-            {(settings.aiConfig.provider === 'gemini' ||
-              settings.aiConfig.provider === 'groq' ||
-              settings.aiConfig.provider === 'openai-compatible') && (
-              <div className="field-group">
-                <label className="field-label" htmlFor="ai-model">
-                  Modelo
-                </label>
-                <input
-                  id="ai-model"
-                  type="text"
-                  className="input"
-                  value={settings.aiConfig.model}
-                  onChange={(e) =>
-                    void updateSettings((prev) => ({
-                      ...prev,
-                      aiConfig: { ...prev.aiConfig, model: e.target.value },
-                    }))
-                  }
-                />
-              </div>
-            )}
-          </div>
-
-          {settings.aiConfig.provider === 'openai-compatible' && (
-            <div className="field-group">
-              <label className="field-label" htmlFor="ai-endpoint">
-                URL base compatível com OpenAI
-              </label>
-              <input
-                id="ai-endpoint"
-                type="url"
-                className="input"
-                placeholder="https://seu-worker.workers.dev/v1 ou http://localhost:11434/v1"
-                value={settings.aiConfig.customEndpoint}
-                onChange={(e) =>
-                  void updateSettings((prev) => ({
-                    ...prev,
-                    aiConfig: { ...prev.aiConfig, customEndpoint: e.target.value },
-                  }))
-                }
-              />
-            </div>
-          )}
-
-          {(settings.aiConfig.provider === 'gemini' ||
-            settings.aiConfig.provider === 'groq' ||
-            settings.aiConfig.provider === 'openai-compatible') && (
-            <div className="field-group">
-              <label className="field-label" htmlFor="ai-key">
-                Chave de API (salva apenas neste aparelho)
-              </label>
-              <input
-                id="ai-key"
-                type="password"
-                className="input"
-                placeholder="Cole sua chave aqui..."
-                value={settings.aiConfig.apiKey}
-                onChange={(e) =>
-                  void updateSettings((prev) => ({
-                    ...prev,
-                    aiConfig: { ...prev.aiConfig, apiKey: e.target.value },
-                  }))
-                }
-              />
-              {settings.aiConfig.provider === 'gemini' && (
-                <a
-                  href="https://aistudio.google.com/app/apikey"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="field-hint"
-                  style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
-                >
-                  Gerar chave gratuita no Google AI Studio <ExternalLink size={12} />
-                </a>
-              )}
-              {settings.aiConfig.provider === 'groq' && (
-                <a
-                  href="https://console.groq.com/keys"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="field-hint"
-                  style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
-                >
-                  Gerar chave gratuita no Console Groq <ExternalLink size={12} />
-                </a>
-              )}
-            </div>
-          )}
-
-          <label className="toggle-line" style={{ cursor: 'pointer' }}>
-            <div>
-              <div className="field-label">Carregar explicação por contexto automaticamente</div>
-              <div className="field-hint">
-                Quando desativado, carrega instantâneo sob demanda ao clicar em "Explicar no contexto" (economiza cota).
-              </div>
-            </div>
-            <input
-              type="checkbox"
-              checked={settings.autoLoadContextAi}
-              onChange={(e) => void updateSettings({ autoLoadContextAi: e.target.checked })}
-            />
-          </label>
-
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center' }}>
-            <button
-              type="button"
-              className="btn"
-              disabled={testingAi}
-              onClick={() => void handleTestAi()}
-            >
-              {testingAi ? <Loader2 size={15} className="spin" /> : <CheckCircle2 size={15} />}
-              Testar conexão de IA
-            </button>
-            {aiStatus && (
-              <span
-                className="field-hint"
-                style={{ color: aiStatus.kind === 'ok' ? 'var(--accent)' : 'var(--danger)' }}
-              >
-                {aiStatus.text}
-              </span>
-            )}
-          </div>
-        </section>
-
         {/* 5. Backup & Dados */}
         <section className="settings-card">
           <div className="settings-card-header">
@@ -576,11 +712,7 @@ export function SettingsView() {
               hidden
               onChange={(e) => void handleImportBackup(e.target.files?.[0])}
             />
-            <button
-              type="button"
-              className="btn"
-              onClick={() => backupInputRef.current?.click()}
-            >
+            <button type="button" className="btn" onClick={() => backupInputRef.current?.click()}>
               <Upload size={16} /> Importar backup JSON
             </button>
 
@@ -596,9 +728,7 @@ export function SettingsView() {
             </button>
           </div>
 
-          {dataStatus && (
-            <div className="alert-banner alert-success">{dataStatus}</div>
-          )}
+          {dataStatus && <div className="alert-banner alert-success">{dataStatus}</div>}
         </section>
       </div>
     </div>

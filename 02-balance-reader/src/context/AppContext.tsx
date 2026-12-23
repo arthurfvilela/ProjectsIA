@@ -8,6 +8,7 @@ import {
   type ReactNode,
 } from 'react';
 import { DEFAULT_SETTINGS } from '../data/defaultSettings';
+import { extractChaptersFromParagraphs } from '../engine/contextIndex';
 import { parseUploadedFile } from '../engine/fileParser';
 import {
   buildLocalContextProfile,
@@ -15,7 +16,7 @@ import {
   detectLanguageHeuristic,
   splitIntoParagraphs,
 } from '../engine/textProcessor';
-import { generateDocumentContextProfile } from '../services/aiService';
+import { generateDocumentContextProfile, hasUsableCloudAi } from '../services/aiService';
 import {
   applyThemeToDocument,
   clearLookupCache,
@@ -25,6 +26,7 @@ import {
   importBackupJson,
   loadInitialData,
   saveDocument,
+  saveFileBlob,
   saveSettings,
   saveVocabularyEntry,
 } from '../storage/db';
@@ -40,6 +42,9 @@ interface AppContextValue {
   isLoading: boolean;
   activeTab: ActiveTab;
   setActiveTab: (tab: ActiveTab) => void;
+  isReaderChromeHidden: boolean;
+  setIsReaderChromeHidden: (hidden: boolean) => void;
+  indexingDocIds: string[];
   documents: ReaderDocument[];
   activeDocumentId: string | null;
   activeDocument: ReaderDocument | null;
@@ -74,11 +79,20 @@ function generateId(prefix: string): string {
 
 export function AppProvider({ children }: { children: ReactNode }) {
   const [isLoading, setIsLoading] = useState(true);
-  const [activeTab, setActiveTab] = useState<ActiveTab>('library');
+  const [activeTab, setActiveTabState] = useState<ActiveTab>('library');
+  const [isReaderChromeHidden, setIsReaderChromeHidden] = useState(false);
+  const [indexingDocIds, setIndexingDocIds] = useState<string[]>([]);
   const [documents, setDocuments] = useState<ReaderDocument[]>([]);
   const [activeDocumentId, setActiveDocumentId] = useState<string | null>(null);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [vocabulary, setVocabulary] = useState<VocabularyEntry[]>([]);
+
+  const setActiveTab = useCallback((tab: ActiveTab) => {
+    setActiveTabState(tab);
+    if (tab !== 'reader') {
+      setIsReaderChromeHidden(false);
+    }
+  }, []);
 
   useEffect(() => {
     let mounted = true;
@@ -105,7 +119,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       if (event.key === 'br-color-scheme') {
         const meta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
         if (meta) {
-          meta.content = event.newValue === 'light' || event.newValue === 'dark' ? event.newValue : 'light dark';
+          meta.content =
+            event.newValue === 'light' || event.newValue === 'dark' ? event.newValue : 'light dark';
         }
       }
       if (event.key === 'br-reading-theme') {
@@ -127,26 +142,65 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const openDocument = useCallback((id: string) => {
     setActiveDocumentId(id);
-    setActiveTab('reader');
+    setActiveTabState('reader');
+    setIsReaderChromeHidden(false);
   }, []);
 
   const upsertLocalDoc = useCallback((updated: ReaderDocument) => {
     setDocuments((prev) => {
       const exists = prev.some((d) => d.id === updated.id);
-      const next = exists ? prev.map((d) => (d.id === updated.id ? updated : d)) : [updated, ...prev];
+      const next = exists
+        ? prev.map((d) => (d.id === updated.id ? updated : d))
+        : [updated, ...prev];
       return [...next].sort((a, b) => b.updatedAt - a.updatedAt);
     });
   }, []);
 
+  const runBackgroundIndexing = useCallback(
+    async (doc: ReaderDocument, currentSettings: AppSettings) => {
+      if (!hasUsableCloudAi(currentSettings.aiConfig)) return;
+      setIndexingDocIds((prev) => (prev.includes(doc.id) ? prev : [...prev, doc.id]));
+      try {
+        const profile = await generateDocumentContextProfile(doc, currentSettings);
+        const updated: ReaderDocument = {
+          ...doc,
+          contextProfile: profile,
+          sourceLanguage: profile.detectedLanguage || doc.sourceLanguage,
+          updatedAt: Date.now(),
+        };
+        await saveDocument(updated);
+        upsertLocalDoc(updated);
+      } catch {
+        // Keep local profile if background AI indexing fails
+      } finally {
+        setIndexingDocIds((prev) => prev.filter((id) => id !== doc.id));
+      }
+    },
+    [upsertLocalDoc],
+  );
+
   const importFile = useCallback(
     async (file: File): Promise<ReaderDocument> => {
       const parsed = await parseUploadedFile(file);
-      const sampleText = parsed.paragraphs.slice(0, 18).map((p) => p.text).join(' ');
+      const sampleText = parsed.paragraphs
+        .slice(0, 18)
+        .map((p) => p.text)
+        .join(' ');
       const sourceLanguage = detectLanguageHeuristic(sampleText);
       const now = Date.now();
+      const docId = generateId('doc');
+
+      const hasOriginalPdf = parsed.format === 'pdf' && Boolean(parsed.originalBuffer);
+      if (hasOriginalPdf && parsed.originalBuffer) {
+        await saveFileBlob({
+          documentId: docId,
+          mimeType: file.type || 'application/pdf',
+          buffer: parsed.originalBuffer,
+        });
+      }
 
       const newDoc: ReaderDocument = {
-        id: generateId('doc'),
+        id: docId,
         title: parsed.title,
         author: parsed.author,
         format: parsed.format,
@@ -154,6 +208,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
         sourceLanguage,
         targetLanguageOverride: null,
         paragraphs: parsed.paragraphs,
+        chapters: parsed.chapters,
+        hasOriginalPdf,
         wordCount: countWords(parsed.paragraphs),
         lastParagraphIndex: 0,
         progressPercent: 0,
@@ -165,9 +221,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
       await saveDocument(newDoc);
       upsertLocalDoc(newDoc);
       setActiveDocumentId(newDoc.id);
+
+      // Automatically read and build full AI context on upload when token is configured
+      if (hasUsableCloudAi(settings.aiConfig)) {
+        void runBackgroundIndexing(newDoc, settings);
+      }
+
       return newDoc;
     },
-    [upsertLocalDoc],
+    [upsertLocalDoc, settings, runBackgroundIndexing],
   );
 
   const createPastedDocument = useCallback(
@@ -183,7 +245,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       }
       const detectedLang = params.sourceLanguage || detectLanguageHeuristic(params.text);
       const now = Date.now();
-      const title = params.title.trim() || paragraphs[0].text.slice(0, 48).trim() || 'Texto Colado';
+      const title =
+        params.title.trim() || paragraphs[0].text.slice(0, 48).trim() || 'Texto Colado';
 
       const newDoc: ReaderDocument = {
         id: generateId('doc'),
@@ -192,6 +255,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
         sourceLanguage: detectedLang,
         targetLanguageOverride: params.targetLanguageOverride ?? null,
         paragraphs,
+        chapters: extractChaptersFromParagraphs(paragraphs),
+        hasOriginalPdf: false,
         wordCount: countWords(paragraphs),
         lastParagraphIndex: 0,
         progressPercent: 0,
@@ -203,9 +268,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
       await saveDocument(newDoc);
       upsertLocalDoc(newDoc);
       setActiveDocumentId(newDoc.id);
+
+      if (hasUsableCloudAi(settings.aiConfig)) {
+        void runBackgroundIndexing(newDoc, settings);
+      }
+
       return newDoc;
     },
-    [upsertLocalDoc],
+    [upsertLocalDoc, settings, runBackgroundIndexing],
   );
 
   const deleteDocument = useCallback(
@@ -280,16 +350,21 @@ export function AppProvider({ children }: { children: ReactNode }) {
     async (id: string): Promise<ReaderDocument> => {
       const target = documents.find((d) => d.id === id);
       if (!target) throw new Error('Documento não encontrado.');
-      const profile = await generateDocumentContextProfile(target, settings);
-      const updated: ReaderDocument = {
-        ...target,
-        contextProfile: profile,
-        sourceLanguage: profile.detectedLanguage || target.sourceLanguage,
-        updatedAt: Date.now(),
-      };
-      await saveDocument(updated);
-      upsertLocalDoc(updated);
-      return updated;
+      setIndexingDocIds((prev) => (prev.includes(id) ? prev : [...prev, id]));
+      try {
+        const profile = await generateDocumentContextProfile(target, settings);
+        const updated: ReaderDocument = {
+          ...target,
+          contextProfile: profile,
+          sourceLanguage: profile.detectedLanguage || target.sourceLanguage,
+          updatedAt: Date.now(),
+        };
+        await saveDocument(updated);
+        upsertLocalDoc(updated);
+        return updated;
+      } finally {
+        setIndexingDocIds((prev) => prev.filter((docId) => docId !== id));
+      }
     },
     [documents, settings, upsertLocalDoc],
   );
@@ -343,6 +418,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       isLoading,
       activeTab,
       setActiveTab,
+      isReaderChromeHidden,
+      setIsReaderChromeHidden,
+      indexingDocIds,
       documents,
       activeDocumentId,
       activeDocument,
@@ -366,6 +444,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [
       isLoading,
       activeTab,
+      setActiveTab,
+      isReaderChromeHidden,
+      indexingDocIds,
       documents,
       activeDocumentId,
       activeDocument,

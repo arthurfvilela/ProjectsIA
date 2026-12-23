@@ -1,10 +1,18 @@
 import { getLanguageByCode } from '../data/languages';
+import {
+  findEarlierMentions,
+  normalizeText,
+  retrieveRelevantPassages,
+} from '../engine/contextIndex';
 import { buildLocalContextProfile } from '../engine/textProcessor';
 import type {
   AiConfig,
   AppSettings,
+  ChatCitation,
+  ChatMessage,
   DictionaryResult,
   DocumentContextProfile,
+  DocumentEntity,
   ReaderDocument,
 } from '../types/models';
 import { translateText } from './lookupService';
@@ -25,8 +33,12 @@ function getChromeLanguageModel(): ChromeLanguageModelAPI | null {
     : null;
 }
 
-function hasUsableCloudAi(aiConfig: AiConfig): boolean {
-  if (aiConfig.provider === 'gemini' || aiConfig.provider === 'groq') {
+export function hasUsableCloudAi(aiConfig: AiConfig): boolean {
+  if (
+    aiConfig.provider === 'gemini' ||
+    aiConfig.provider === 'groq' ||
+    aiConfig.provider === 'openrouter'
+  ) {
     return aiConfig.apiKey.trim().length > 8;
   }
   if (aiConfig.provider === 'openai-compatible') {
@@ -41,16 +53,28 @@ function hasUsableCloudAi(aiConfig: AiConfig): boolean {
 export function getAiProviderLabel(aiConfig: AiConfig): string {
   switch (aiConfig.provider) {
     case 'gemini':
-      return aiConfig.apiKey.trim() ? `Gemini (${aiConfig.model || 'gemini-2.5-flash'})` : 'Gemini (sem chave)';
+      return aiConfig.apiKey.trim()
+        ? `Gemini (${aiConfig.model || 'gemini-2.5-flash'})`
+        : 'Gemini (sem token)';
     case 'groq':
-      return aiConfig.apiKey.trim() ? `Groq (${aiConfig.model || 'llama-3.3-70b-versatile'})` : 'Groq (sem chave)';
+      return aiConfig.apiKey.trim()
+        ? `Groq (${aiConfig.model || 'llama-3.3-70b-versatile'})`
+        : 'Groq (sem token)';
+    case 'openrouter':
+      return aiConfig.apiKey.trim()
+        ? `OpenRouter (${aiConfig.model || 'google/gemini-2.0-flash-exp:free'})`
+        : 'OpenRouter (sem token)';
     case 'chrome-ai':
-      return getChromeLanguageModel() ? 'Chrome AI Local (Gemini Nano)' : 'Chrome AI (indisponível)';
+      return getChromeLanguageModel()
+        ? 'Chrome AI Local (Gemini Nano)'
+        : 'Chrome AI (indisponível)';
     case 'openai-compatible':
-      return aiConfig.customEndpoint.trim() ? 'Endpoint IA Customizado' : 'Endpoint (não configurado)';
+      return aiConfig.customEndpoint.trim()
+        ? 'Endpoint IA Customizado'
+        : 'Endpoint (não configurado)';
     case 'free-smart':
     default:
-      return 'Modo Gratuito Sem Chave';
+      return 'Modo Gratuito Sem Token';
   }
 }
 
@@ -58,11 +82,12 @@ async function callGenerativeText(
   systemPrompt: string,
   userPrompt: string,
   aiConfig: AiConfig,
+  maxTokens = 700,
 ): Promise<string> {
   if (aiConfig.provider === 'gemini') {
     const apiKey = aiConfig.apiKey.trim();
     if (!apiKey) {
-      throw new Error('Informe sua chave gratuita do Google AI Studio nas Configurações.');
+      throw new Error('Informe seu token gratuito do Google AI Studio em Ajustes → IA.');
     }
     const model = (aiConfig.model || 'gemini-2.5-flash').trim();
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
@@ -75,7 +100,7 @@ async function callGenerativeText(
         contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
         generationConfig: {
           temperature: 0.25,
-          maxOutputTokens: 520,
+          maxOutputTokens: maxTokens,
         },
       }),
     });
@@ -95,32 +120,53 @@ async function callGenerativeText(
     return text;
   }
 
-  if (aiConfig.provider === 'groq' || aiConfig.provider === 'openai-compatible') {
+  if (
+    aiConfig.provider === 'groq' ||
+    aiConfig.provider === 'openrouter' ||
+    aiConfig.provider === 'openai-compatible'
+  ) {
     const isGroq = aiConfig.provider === 'groq';
+    const isOpenRouter = aiConfig.provider === 'openrouter';
     const endpoint = isGroq
       ? 'https://api.groq.com/openai/v1/chat/completions'
-      : `${aiConfig.customEndpoint.trim().replace(/\/+$/, '')}/chat/completions`;
+      : isOpenRouter
+        ? 'https://openrouter.ai/api/v1/chat/completions'
+        : `${aiConfig.customEndpoint.trim().replace(/\/+$/, '')}/chat/completions`;
 
-    if (isGroq && !aiConfig.apiKey.trim()) {
-      throw new Error('Informe sua chave gratuita da Groq nas Configurações.');
+    if ((isGroq || isOpenRouter) && !aiConfig.apiKey.trim()) {
+      throw new Error(
+        `Informe seu token gratuito ${isGroq ? 'da Groq' : 'do OpenRouter'} em Ajustes → IA.`,
+      );
     }
-    if (!isGroq && !aiConfig.customEndpoint.trim()) {
-      throw new Error('Informe a URL do endpoint compatível com OpenAI nas Configurações.');
+    if (!isGroq && !isOpenRouter && !aiConfig.customEndpoint.trim()) {
+      throw new Error('Informe a URL do endpoint compatível com OpenAI em Ajustes → IA.');
     }
 
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (aiConfig.apiKey.trim()) {
       headers.Authorization = `Bearer ${aiConfig.apiKey.trim()}`;
     }
+    if (isOpenRouter) {
+      headers['HTTP-Referer'] = typeof window !== 'undefined' ? window.location.origin : 'https://balancereader.app';
+      headers['X-Title'] = 'BalanceReader';
+    }
 
-    const model = (aiConfig.model || (isGroq ? 'llama-3.3-70b-versatile' : 'default')).trim();
+    const model = (
+      aiConfig.model ||
+      (isGroq
+        ? 'llama-3.3-70b-versatile'
+        : isOpenRouter
+          ? 'google/gemini-2.0-flash-exp:free'
+          : 'default')
+    ).trim();
+
     const response = await fetch(endpoint, {
       method: 'POST',
       headers,
       body: JSON.stringify({
         model,
         temperature: 0.25,
-        max_tokens: 520,
+        max_tokens: maxTokens,
         messages: [
           { role: 'system', content: systemPrompt },
           { role: 'user', content: userPrompt },
@@ -160,20 +206,45 @@ async function callGenerativeText(
   throw new Error('Nenhum provedor de IA generativa configurado.');
 }
 
-function buildRepresentativeSample(doc: ReaderDocument, maxChars = 5500): string {
+function buildRepresentativeSample(doc: ReaderDocument, maxChars = 26000): string {
   const all = doc.paragraphs.map((p) => p.text).filter(Boolean);
   if (all.length === 0) return doc.title;
 
   const joined = all.join('\n\n');
   if (joined.length <= maxChars) return joined;
 
-  const third = Math.floor(maxChars / 3);
-  const start = joined.slice(0, third);
-  const middleIdx = Math.floor(joined.length / 2 - third / 2);
-  const middle = joined.slice(middleIdx, middleIdx + third);
-  const end = joined.slice(joined.length - third);
+  const slices = 6;
+  const chunkSize = Math.floor(maxChars / slices);
+  const parts: string[] = [];
 
-  return `[INÍCIO]\n${start}\n\n[MEIO]\n${middle}\n\n[FIM]\n${end}`;
+  for (let i = 0; i < slices; i += 1) {
+    const ratio = i / (slices - 1);
+    const start = Math.floor(ratio * Math.max(0, joined.length - chunkSize));
+    const label = i === 0 ? 'INÍCIO' : i === slices - 1 ? 'FIM' : `PARTE ${i + 1}/${slices}`;
+    parts.push(`[${label}]\n${joined.slice(start, start + chunkSize)}`);
+  }
+
+  return parts.join('\n\n');
+}
+
+export function findEntityMatch(
+  doc: ReaderDocument,
+  term: string,
+): DocumentEntity | null {
+  const entities = doc.contextProfile?.charactersOrEntities;
+  if (!entities || entities.length === 0) return null;
+
+  const normTerm = normalizeText(term).replace(/^["'“”‘’]+|["'“”‘’]+$/g, '');
+  if (normTerm.length < 3) return null;
+
+  for (const entity of entities) {
+    const normName = normalizeText(entity.name);
+    if (normName === normTerm) return entity;
+    const nameParts = normName.split(' ').filter((p) => p.length >= 3);
+    if (nameParts.includes(normTerm)) return entity;
+  }
+
+  return null;
 }
 
 export async function generateDocumentContextProfile(
@@ -184,35 +255,55 @@ export async function generateDocumentContextProfile(
     return buildLocalContextProfile(doc.title, doc.paragraphs, doc.sourceLanguage);
   }
 
-  const sample = buildRepresentativeSample(doc);
-  const targetLangName = getLanguageByCode(doc.targetLanguageOverride || settings.defaultTargetLanguage).name;
+  const sample = buildRepresentativeSample(doc, 26000);
+  const targetLangName = getLanguageByCode(
+    doc.targetLanguageOverride || settings.defaultTargetLanguage,
+  ).name;
 
   const systemPrompt =
-    'Você é um assistente de leitura literária e técnica. Analise o texto enviado e responda APENAS com JSON válido (sem markdown, sem cercas ```), seguindo exatamente o formato: {"summary":"...","domain":"...","detectedLanguage":"pt|en|es|fr|de|it|...","keyTerms":[{"term":"...","meaning":"..."}]}.';
+    'Você é um especialista literário, técnico e analista de livros. Leia a amostra e responda APENAS com JSON válido (sem markdown, sem cercas ```), seguindo exatamente o esquema: {"summary":"...","genre":"...","domain":"...","detectedLanguage":"pt|en|es|fr|de|it|...","charactersOrEntities":[{"name":"...","role":"...","details":"..."}],"keyTerms":[{"term":"...","meaning":"..."}]}.';
 
   const userPrompt = `Título: ${doc.title}
-Idioma para escrever summary, domain e meanings: ${targetLangName}
-Extraia até 7 termos ou expressões importantes cujo significado depende do contexto.
+Idioma das explicações (summary, genre, domain, role, details, meaning): ${targetLangName}
+Mapeie:
+- summary: resumo conciso e útil da obra/artigo (3-4 frases)
+- genre: gênero (ex.: Romance, Poesia, Artigo Técnico, Ensaio Filosófico, Manual)
+- domain: tema/área específica
+- charactersOrEntities: até 12 personagens, autores, lugares ou entidades recorrentes (com papel e detalhes-chave)
+- keyTerms: até 12 jargões técnicos, metáforas ou expressões cujo significado depende do contexto
 
 Amostra do documento:
 ${sample}`;
 
-  const raw = await callGenerativeText(systemPrompt, userPrompt, settings.aiConfig);
+  const raw = await callGenerativeText(systemPrompt, userPrompt, settings.aiConfig, 1400);
   const cleaned = raw.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim();
   const jsonStart = cleaned.indexOf('{');
   const jsonEnd = cleaned.lastIndexOf('}');
-  const jsonSlice = jsonStart >= 0 && jsonEnd > jsonStart ? cleaned.slice(jsonStart, jsonEnd + 1) : cleaned;
+  const jsonSlice =
+    jsonStart >= 0 && jsonEnd > jsonStart ? cleaned.slice(jsonStart, jsonEnd + 1) : cleaned;
 
   const parsed = JSON.parse(jsonSlice) as Partial<DocumentContextProfile>;
 
   return {
     summary: parsed.summary?.trim() || 'Resumo gerado por IA.',
+    genre: parsed.genre?.trim() || undefined,
     domain: parsed.domain?.trim() || 'Leitura geral',
     detectedLanguage: parsed.detectedLanguage?.trim() || doc.sourceLanguage,
+    charactersOrEntities: Array.isArray(parsed.charactersOrEntities)
+      ? parsed.charactersOrEntities
+          .filter(
+            (item) =>
+              item &&
+              typeof item.name === 'string' &&
+              typeof item.role === 'string' &&
+              typeof item.details === 'string',
+          )
+          .slice(0, 12)
+      : [],
     keyTerms: Array.isArray(parsed.keyTerms)
       ? parsed.keyTerms
           .filter((item) => item && typeof item.term === 'string' && typeof item.meaning === 'string')
-          .slice(0, 8)
+          .slice(0, 12)
       : [],
     generatedBy: 'ai',
     updatedAt: Date.now(),
@@ -234,16 +325,28 @@ export async function explainWordInContext(params: {
   origin: 'ai' | 'local';
   providerLabel: string;
   sentenceTranslation: string | null;
+  earlierMentions: ChatCitation[];
+  entityMatch: DocumentEntity | null;
 }> {
-  const { doc, paragraphIndex, term, sentence, sourceLanguage, targetLanguage, literalTranslation, dictionary, settings } =
-    params;
+  const {
+    doc,
+    paragraphIndex,
+    term,
+    sentence,
+    sourceLanguage,
+    targetLanguage,
+    literalTranslation,
+    dictionary,
+    settings,
+  } = params;
 
-  // Check if a curated keyTerm in the document profile matches directly
+  const earlierMentions = findEarlierMentions(doc, term, paragraphIndex, 4);
+  const entityMatch = findEntityMatch(doc, term);
   const matchingKeyTerm = doc.contextProfile?.keyTerms.find(
-    (k) => k.term.toLowerCase() === term.trim().toLowerCase(),
+    (k) => normalizeText(k.term) === normalizeText(term),
   );
 
-  // Use generative AI when configured
+  // Deep generative AI explanation
   if (hasUsableCloudAi(settings.aiConfig)) {
     const prevParagraph = doc.paragraphs[paragraphIndex - 1]?.text ?? '';
     const currentParagraph = doc.paragraphs[paragraphIndex]?.text ?? sentence;
@@ -251,84 +354,199 @@ export async function explainWordInContext(params: {
     const srcLangName = getLanguageByCode(sourceLanguage).name;
     const tgtLangName = getLanguageByCode(targetLanguage).name;
 
-    const systemPrompt =
-      'Você é um tutor de leitura preciso e conciso. Explique o significado real da palavra ou expressão NO CONTEXTO fornecido, em no máximo 4 frases curtas e diretas. Não use saudações nem títulos longos.';
+    const entitiesSummary = doc.contextProfile?.charactersOrEntities?.length
+      ? doc.contextProfile.charactersOrEntities
+          .map((e) => `- ${e.name} (${e.role}): ${e.details}`)
+          .join('\n')
+      : '';
 
-    const userPrompt = `Idioma de resposta: ${tgtLangName}
-Idioma original do texto: ${srcLangName}
-Documento: "${doc.title}"
+    const earlierBlock = earlierMentions.length
+      ? earlierMentions.map((m) => `- [§${m.paragraphIndex + 1}] "${m.excerpt}"`).join('\n')
+      : '';
+
+    const systemPrompt = `Você é um tutor de leitura inteligente dentro do app BalanceReader.
+Explique com clareza, profundidade e objetividade (sem saudações, em 3 a 5 frases diretas) o que o termo selecionado significa DENTRO desta obra.
+
+Adapte automaticamente sua resposta ao caso:
+1. Se for PERSONAGEM, PESSOA, AUTOR OU LUGAR: explique quem/o que é, seu papel na obra e retome as referências anteriores listadas abaixo (SEM dar spoilers de trechos futuros).
+2. Se for JARGÃO OU TERMO TÉCNICO (especialmente quando o texto já está no idioma do leitor): dê uma explicação didática e acessível do conceito, como ele funciona aqui e um exemplo simples se ajudar. NUNCA diga "mesmo idioma".
+3. Se for POESIA, METÁFORA, EXPRESSÃO IDIOMÁTICA OU PALAVRA ESTRANGEIRA: explique o sentido real/figurado neste verso ou frase, apontando quando difere do sentido literal e oferecendo equivalentes naturais.`;
+
+    const userPrompt = `Idioma da resposta: ${tgtLangName}
+Idioma original: ${srcLangName}
+Obra: "${doc.title}"
+${doc.contextProfile?.genre ? `Gênero: ${doc.contextProfile.genre}` : ''}
 ${doc.contextProfile?.domain ? `Domínio/tema: ${doc.contextProfile.domain}` : ''}
 ${doc.contextProfile?.summary ? `Resumo geral: ${doc.contextProfile.summary}` : ''}
+${entitiesSummary ? `\nPersonagens / Entidades mapeadas:\n${entitiesSummary}` : ''}
+${earlierBlock ? `\nMenções anteriores antes deste ponto (evite spoilers futuros):\n${earlierBlock}` : ''}
 
 Termo selecionado: "${term}"
 ${literalTranslation ? `Tradução isolada: "${literalTranslation}"` : ''}
+${dictionary?.definitions?.[0]?.definition ? `Definição de dicionário: "${dictionary.definitions[0].definition}"` : ''}
 Frase exata: "${sentence}"
 
 Trecho ao redor:
-${prevParagraph ? `[Antes] ${prevParagraph.slice(-380)}\n` : ''}[Atual] ${currentParagraph}
-${nextParagraph ? `[Depois] ${nextParagraph.slice(0, 380)}` : ''}
+${prevParagraph ? `[Antes] ${prevParagraph.slice(-360)}\n` : ''}[Atual] ${currentParagraph}
+${nextParagraph ? `[Depois] ${nextParagraph.slice(0, 360)}` : ''}`;
 
-Explique:
-1. O que "${term}" significa exatamente neste trecho.
-2. Se difere do sentido literal ou comum (ex.: expressão idiomática, falso cognato, termo técnico), aponte o motivo.
-3. Dê 1 ou 2 equivalentes naturais em ${tgtLangName}.`;
-
-    const explanation = await callGenerativeText(systemPrompt, userPrompt, settings.aiConfig);
+    const explanation = await callGenerativeText(systemPrompt, userPrompt, settings.aiConfig, 650);
     return {
       explanation,
       origin: 'ai',
       providerLabel: getAiProviderLabel(settings.aiConfig),
       sentenceTranslation: null,
+      earlierMentions,
+      entityMatch,
     };
   }
 
-  // Free smart mode without API key: combine sentence translation + dictionary + document notes
-  const sentenceResult =
-    sourceLanguage !== targetLanguage
-      ? await translateText(sentence, sourceLanguage, targetLanguage)
-      : { translation: null, source: 'same-language' };
-
+  // Free smart mode without API token: combine entities, earlier mentions, key terms, dictionary & sentence translation
   const parts: string[] = [];
 
+  if (entityMatch) {
+    parts.push(`**${entityMatch.name}** (${entityMatch.role}): ${entityMatch.details}`);
+  }
+
   if (matchingKeyTerm) {
-    parts.push(`No contexto deste documento: ${matchingKeyTerm.meaning}.`);
+    parts.push(`No contexto desta obra: ${matchingKeyTerm.meaning}.`);
   }
 
-  if (sentenceResult.translation) {
-    parts.push(`Tradução da frase inteira no contexto: "${sentenceResult.translation}"`);
-  } else if (sourceLanguage === targetLanguage) {
-    const firstDef = dictionary?.definitions[0]?.definition;
-    if (firstDef) {
-      parts.push(`Definição aplicada à frase "${sentence}": ${firstDef}`);
-    } else {
-      parts.push(`Termo analisado na frase: "${sentence}".`);
+  if (sourceLanguage !== targetLanguage) {
+    const sentenceResult = await translateText(sentence, sourceLanguage, targetLanguage);
+    if (sentenceResult.translation) {
+      parts.push(`Sentido da frase no contexto: "${sentenceResult.translation}"`);
     }
-  } else if (literalTranslation) {
-    parts.push(`Tradução rápida: "${literalTranslation}". Ocorrendo na frase: "${sentence}".`);
+    if (earlierMentions.length > 0) {
+      parts.push(
+        `Encontrei ${earlierMentions.length} referência(s) anterior(es) a "${term}" neste arquivo — veja os trechos abaixo para relembrar o contexto.`,
+      );
+    }
+    if (parts.length === 0 && literalTranslation) {
+      parts.push(`Tradução rápida: "${literalTranslation}".`);
+    }
+    return {
+      explanation:
+        parts.join('\n\n') ||
+        'Conecte um token gratuito (Gemini, Groq ou OpenRouter) em Ajustes para explicações profundas de personagens, poesia e contexto.',
+      origin: 'local',
+      providerLabel: 'Modo Gratuito Sem Token',
+      sentenceTranslation: sentenceResult.translation,
+      earlierMentions,
+      entityMatch,
+    };
   }
 
-  if (!matchingKeyTerm && parts.length === 0) {
-    parts.push(`Sem chave de IA configurada. Adicione uma chave gratuita do Google Gemini ou Groq em Ajustes para explicações contextuais profundas.`);
-  } else {
-    parts.push('Dica: para análises semânticas profundas com IA, configure uma chave gratuita (Gemini ou Groq) na aba Ajustes.');
+  // Same-language reading (technical/literary jargon!)
+  if (dictionary?.definitions?.[0]?.definition) {
+    parts.push(`Definição aplicada à leitura: ${dictionary.definitions[0].definition}`);
+  }
+  if (earlierMentions.length > 0) {
+    parts.push(
+      `Encontrei ${earlierMentions.length} ocorrência(s) anterior(es) de "${term}" neste documento — confira abaixo para ver como o autor já usou o conceito.`,
+    );
+  }
+  if (parts.length === 0) {
+    parts.push(
+      `Para receber uma explicação didática sob medida para o jargão "${term}" neste trecho (além de personagens, metáforas e poesia), conecte um token gratuito em Ajustes → IA.`,
+    );
   }
 
   return {
     explanation: parts.join('\n\n'),
     origin: 'local',
-    providerLabel: 'Modo Gratuito Sem Chave',
-    sentenceTranslation: sentenceResult.translation,
+    providerLabel: 'Modo Gratuito Sem Token',
+    sentenceTranslation: null,
+    earlierMentions,
+    entityMatch,
   };
+}
+
+export async function askDocumentChat(params: {
+  doc: ReaderDocument;
+  question: string;
+  history: ChatMessage[];
+  currentParagraphIndex: number;
+  settings: AppSettings;
+}): Promise<{ answer: string; citations: ChatCitation[]; origin: 'ai' | 'local' }> {
+  const { doc, question, history, currentParagraphIndex, settings } = params;
+  const relevant = retrieveRelevantPassages(doc, question, currentParagraphIndex, 6);
+  const citations: ChatCitation[] = relevant.slice(0, 4).map((r) => ({
+    paragraphIndex: r.paragraphIndex,
+    excerpt: r.excerpt,
+  }));
+
+  if (!hasUsableCloudAi(settings.aiConfig)) {
+    if (relevant.length === 0) {
+      return {
+        answer:
+          'Não encontrei trechos diretos para essa pergunta na busca local. Conecte um token gratuito de IA (Google Gemini, Groq ou OpenRouter) em Ajustes para conversar livremente sobre o documento!',
+        citations: [],
+        origin: 'local',
+      };
+    }
+
+    const intro = `Modo sem token ativo — encontrei ${relevant.length} trecho(s) relacionado(s) no próprio documento. Clique em qualquer citação abaixo para pular até o local, ou conecte um token gratuito em Ajustes → IA para respostas completas e explicadas.`;
+    return {
+      answer: intro,
+      citations,
+      origin: 'local',
+    };
+  }
+
+  const targetLangName = getLanguageByCode(
+    doc.targetLanguageOverride || settings.defaultTargetLanguage,
+  ).name;
+
+  const currentPara = doc.paragraphs[currentParagraphIndex]?.text ?? '';
+  const passageBlock = relevant
+    .map((r) => `[§${r.paragraphIndex + 1}] ${r.excerpt}`)
+    .join('\n\n');
+
+  const entitiesBlock = doc.contextProfile?.charactersOrEntities?.length
+    ? doc.contextProfile.charactersOrEntities
+        .map((e) => `- ${e.name} (${e.role}): ${e.details}`)
+        .join('\n')
+    : '';
+
+  const recentHistory = history
+    .slice(-6)
+    .map((m) => `${m.role === 'user' ? 'Leitor' : 'Assistente'}: ${m.content}`)
+    .join('\n');
+
+  const systemPrompt = `Você é o assistente de pesquisa e leitura integrado ao BalanceReader.
+Responda em ${targetLangName}, de forma clara, direta e bem estruturada.
+Baseie-se prioritariamente no documento lido pelo usuário (citando parágrafos como §N quando útil). Se o usuário perguntar sobre um conceito, contexto histórico ou referência externa citada no livro, você também pode esclarecer para que ele não precise sair do aplicativo.
+Respeite o ponto atual de leitura (§${currentParagraphIndex + 1}) para evitar spoilers desnecessários, salvo se o usuário pedir expressamente.`;
+
+  const userPrompt = `Obra: "${doc.title}"
+${doc.contextProfile?.genre ? `Gênero: ${doc.contextProfile.genre}` : ''}
+${doc.contextProfile?.domain ? `Tema: ${doc.contextProfile.domain}` : ''}
+${doc.contextProfile?.summary ? `Resumo: ${doc.contextProfile.summary}` : ''}
+${entitiesBlock ? `\nPersonagens / Entidades:\n${entitiesBlock}` : ''}
+
+Posição atual do leitor (§${currentParagraphIndex + 1}):
+"${currentPara.slice(0, 500)}"
+
+Trechos mais relevantes encontrados no texto:
+${passageBlock}
+${recentHistory ? `\nConversa recente:\n${recentHistory}` : ''}
+
+Pergunta do leitor: ${question}`;
+
+  const answer = await callGenerativeText(systemPrompt, userPrompt, settings.aiConfig, 900);
+  return { answer, citations, origin: 'ai' };
 }
 
 export async function testAiConnection(settings: AppSettings): Promise<string> {
   if (!hasUsableCloudAi(settings.aiConfig)) {
-    return 'Modo gratuito sem chave ativo (usa tradução de frase + dicionário + perfil local).';
+    return 'Modo gratuito sem token ativo (usa busca local + dicionário + tradução de frase).';
   }
   const reply = await callGenerativeText(
     'Responda em uma única frase curta em português confirmando conexão.',
     'Diga apenas: Conexão com BalanceReader funcionando perfeitamente.',
     settings.aiConfig,
+    100,
   );
   return reply;
 }
