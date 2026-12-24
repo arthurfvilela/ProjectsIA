@@ -222,6 +222,46 @@ export function retrieveRelevantPassages(
   }
 
   scored.sort((a, b) => b.score - a.score);
+
+  // Fallback for cross-language questions (e.g. PT question on EN doc) or broad summary prompts
+  if (scored.length === 0 && doc.paragraphs.length > 0) {
+    const pickedIndexes = new Set<number>([0]);
+    if (currentParagraphIndex > 0 && currentParagraphIndex < doc.paragraphs.length) {
+      pickedIndexes.add(currentParagraphIndex);
+    }
+    const mid = Math.floor(doc.paragraphs.length / 2);
+    const last = doc.paragraphs.length - 1;
+    pickedIndexes.add(mid);
+    pickedIndexes.add(last);
+    for (let i = 1; i < doc.paragraphs.length && pickedIndexes.size < limit; i += 1) {
+      pickedIndexes.add(i);
+    }
+    return Array.from(pickedIndexes)
+      .sort((a, b) => a - b)
+      .slice(0, limit)
+      .map((idx, rank) => ({
+        paragraphIndex: doc.paragraphs[idx].index,
+        excerpt: makeExcerpt(doc.paragraphs[idx].text, undefined, 280),
+        score: limit - rank,
+      }));
+  }
+
+  // If very few exact hits matched, pad with opening paragraphs so the AI always has context
+  if (scored.length < 2 && doc.paragraphs.length > scored.length) {
+    const seen = new Set(scored.map((s) => s.paragraphIndex));
+    for (let i = 0; i < doc.paragraphs.length && scored.length < Math.min(limit, 3); i += 1) {
+      const p = doc.paragraphs[i];
+      if (!seen.has(p.index)) {
+        seen.add(p.index);
+        scored.push({
+          paragraphIndex: p.index,
+          excerpt: makeExcerpt(p.text, undefined, 260),
+          score: 0.1,
+        });
+      }
+    }
+  }
+
   return scored.slice(0, limit);
 }
 

@@ -68,12 +68,14 @@ void chrome.sidePanel.setOptions({ enabled: false }).catch(() => {});
 chrome.action.onClicked.addListener((tab) => {
   if (!tab?.id) return;
   const tabId = tab.id;
-  void chrome.sidePanel.setOptions({
-    tabId,
-    path: `sidepanel.html?tabId=${tabId}`,
-    enabled: true,
-  });
-  void chrome.sidePanel.open({ tabId });
+  void chrome.sidePanel
+    .setOptions({
+      tabId,
+      path: `sidepanel.html?tabId=${tabId}`,
+      enabled: true,
+    })
+    .catch(() => {});
+  void chrome.sidePanel.open({ tabId }).catch(() => {});
 });
 
 chrome.alarms.onAlarm.addListener(async (alarm) => {
@@ -100,14 +102,17 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
 
   if (info.menuItemId === MENU_EXPLAIN && info.selectionText) {
     // Open side panel synchronously in user-gesture turn (before any await)
-    void chrome.sidePanel.setOptions({
-      tabId,
-      path: `sidepanel.html?tabId=${tabId}`,
-      enabled: true,
-    });
-    void chrome.sidePanel.open({ tabId });
+    void chrome.sidePanel
+      .setOptions({
+        tabId,
+        path: `sidepanel.html?tabId=${tabId}`,
+        enabled: true,
+      })
+      .catch(() => {});
+    void chrome.sidePanel.open({ tabId }).catch(() => {});
 
     void (async () => {
+      // Side panel observes chrome.storage.onChanged (no sendMessage race condition!)
       await chrome.storage.session.set({
         [`pendingAction_${tabId}`]: {
           kind: 'selection',
@@ -118,23 +123,20 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
           timestamp: Date.now(),
         },
       });
-      try {
-        await chrome.runtime.sendMessage({ type: 'PENDING_ACTION_UPDATED', tabId });
-      } catch {
-        // Side panel may still be mounting and will read chrome.storage.session directly
-      }
       await flashBadge('✓');
     })();
     return;
   }
 
   if (info.menuItemId === MENU_IMAGE && info.srcUrl) {
-    void chrome.sidePanel.setOptions({
-      tabId,
-      path: `sidepanel.html?tabId=${tabId}`,
-      enabled: true,
-    });
-    void chrome.sidePanel.open({ tabId });
+    void chrome.sidePanel
+      .setOptions({
+        tabId,
+        path: `sidepanel.html?tabId=${tabId}`,
+        enabled: true,
+      })
+      .catch(() => {});
+    void chrome.sidePanel.open({ tabId }).catch(() => {});
 
     void (async () => {
       await chrome.storage.session.set({
@@ -146,11 +148,6 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
           timestamp: Date.now(),
         },
       });
-      try {
-        await chrome.runtime.sendMessage({ type: 'PENDING_ACTION_UPDATED', tabId });
-      } catch {
-        // Side panel may still be mounting
-      }
       await flashBadge('IA');
     })();
   }

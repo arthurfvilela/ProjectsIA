@@ -54,6 +54,14 @@ interface ChromeLike {
       get: (key: string) => Promise<Record<string, unknown>>;
       remove: (key: string) => Promise<void>;
     };
+    onChanged?: {
+      addListener: (
+        cb: (changes: Record<string, { newValue?: unknown; oldValue?: unknown }>, areaName: string) => void,
+      ) => void;
+      removeListener: (
+        cb: (changes: Record<string, { newValue?: unknown; oldValue?: unknown }>, areaName: string) => void,
+      ) => void;
+    };
   };
 }
 

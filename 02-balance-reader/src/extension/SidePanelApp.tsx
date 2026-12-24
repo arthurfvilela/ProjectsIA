@@ -14,8 +14,16 @@ import { ImageInspectorContent } from '../components/ImageInspectorContent';
 import { WordInspectorContent } from '../components/WordInspectorContent';
 import { AppProvider, useApp } from '../context/AppContext';
 import { extractChaptersFromParagraphs } from '../engine/contextIndex';
+import { parseUploadedFile } from '../engine/fileParser';
 import { buildLocalContextProfile, countWords, detectLanguageHeuristic } from '../engine/textProcessor';
-import type { ImageSelection, ReaderDocument, WordSelection } from '../types/models';
+import { generateDocumentContextProfile, hasUsableCloudAi } from '../services/aiService';
+import { getLookupCache, putLookupCache } from '../storage/db';
+import type {
+  DocumentContextProfile,
+  ImageSelection,
+  ReaderDocument,
+  WordSelection,
+} from '../types/models';
 import { SettingsView } from '../views/SettingsView';
 import {
   captureVisibleTab,
@@ -64,12 +72,25 @@ function makeEmptyPageDoc(title: string, url: string): ReaderDocument {
   };
 }
 
+function fileNameFromPdfUrl(url: string): string {
+  try {
+    const parsed = new URL(url);
+    const last = decodeURIComponent(parsed.pathname.split('/').pop() || 'documento.pdf');
+    return last.toLowerCase().endsWith('.pdf') ? last : `${last}.pdf`;
+  } catch {
+    return 'documento.pdf';
+  }
+}
+
+const CONTEXT_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+
 function SidePanelInner() {
-  const { settings } = useApp();
+  const { settings, isLoading: isAppLoading } = useApp();
   const [panelTab, setPanelTab] = useState<PanelTab>('inspector');
   const [activeTab, setActiveTab] = useState<ActiveTabInfo | null>(null);
   const [pageDoc, setPageDoc] = useState<ReaderDocument>(() => makeEmptyPageDoc('Página Web', ''));
   const [loadingPage, setLoadingPage] = useState(false);
+  const [analyzingAi, setAnalyzingAi] = useState(false);
   const [capturing, setCapturing] = useState(false);
   const [statusError, setStatusError] = useState<string | null>(null);
 
@@ -79,14 +100,84 @@ function SidePanelInner() {
 
   const pageDocRef = useRef<ReaderDocument>(pageDoc);
   pageDocRef.current = pageDoc;
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
   const boundTabIdRef = useRef<number | null>(readBoundTabIdFromUrl());
+  const indexingKeyRef = useRef<string | null>(null);
+  const initializedRef = useRef(false);
 
   const pageIsPdf = isPdfUrl(activeTab?.url);
   const isRestrictedUrl =
     Boolean(activeTab?.url) &&
     /^(chrome|edge|about|chrome-extension):/i.test(activeTab?.url ?? '');
 
-  const syncCurrentTab = useCallback(async () => {
+  const ensureAiContextForPage = useCallback(async (doc: ReaderDocument, forceRefresh = false) => {
+    if (doc.paragraphs.length === 0 || !doc.fileName) return;
+    const cacheKey = `ext-ctx::${doc.fileName}`;
+    if (!forceRefresh && indexingKeyRef.current === cacheKey) return;
+
+    // 1) Check 24h cache first (0 tokens on reopen!)
+    if (!forceRefresh) {
+      try {
+        const cached = await getLookupCache(cacheKey);
+        if (cached?.contextExplanation && Date.now() - cached.updatedAt < CONTEXT_CACHE_TTL_MS) {
+          const parsedProfile = JSON.parse(cached.contextExplanation) as DocumentContextProfile;
+          if (parsedProfile?.summary) {
+            setPageDoc((prev) =>
+              prev.fileName === doc.fileName
+                ? {
+                    ...prev,
+                    contextProfile: parsedProfile,
+                    sourceLanguage: parsedProfile.detectedLanguage || prev.sourceLanguage,
+                  }
+                : prev,
+            );
+            return;
+          }
+        }
+      } catch {
+        // Proceed to live analysis
+      }
+    }
+
+    const currentSettings = settingsRef.current;
+    if (!hasUsableCloudAi(currentSettings.aiConfig)) return;
+    if (!forceRefresh && !currentSettings.autoIndexOnUpload) return;
+
+    indexingKeyRef.current = cacheKey;
+    setAnalyzingAi(true);
+    try {
+      const profile = await generateDocumentContextProfile(doc, currentSettings);
+      setPageDoc((prev) =>
+        prev.fileName === doc.fileName
+          ? {
+              ...prev,
+              contextProfile: profile,
+              sourceLanguage: profile.detectedLanguage || prev.sourceLanguage,
+            }
+          : prev,
+      );
+      await putLookupCache({
+        cacheKey,
+        term: doc.title,
+        sourceLanguage: profile.detectedLanguage || doc.sourceLanguage,
+        targetLanguage: doc.targetLanguageOverride || currentSettings.defaultTargetLanguage,
+        translation: null,
+        dictionary: null,
+        wikipedia: null,
+        contextExplanation: JSON.stringify(profile),
+        contextOrigin: 'ai',
+        updatedAt: Date.now(),
+      });
+    } catch {
+      // Keep local profile silently if rate-limited or offline
+    } finally {
+      if (indexingKeyRef.current === cacheKey) indexingKeyRef.current = null;
+      setAnalyzingAi(false);
+    }
+  }, []);
+
+  const syncCurrentTab = useCallback(async (forceAiReindex = false) => {
     setStatusError(null);
     let tab: ActiveTabInfo | null = null;
     if (boundTabIdRef.current) {
@@ -97,9 +188,55 @@ function SidePanelInner() {
     }
     setActiveTab(tab);
 
-    if (!tab?.id || isPdfUrl(tab.url) || /^(chrome|edge|about|chrome-extension):/i.test(tab.url ?? '')) {
+    if (!tab?.id || /^(chrome|edge|about|chrome-extension):/i.test(tab.url ?? '')) {
       if (tab?.title) {
         setPageDoc(makeEmptyPageDoc(tab.title, tab.url ?? ''));
+      }
+      return;
+    }
+
+    // Direct PDF reading inside the Side Panel (no empty context in Chat!)
+    if (isPdfUrl(tab.url) && tab.url) {
+      setLoadingPage(true);
+      try {
+        const res = await fetch(tab.url);
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        const blob = await res.blob();
+        const file = new File([blob], fileNameFromPdfUrl(tab.url), { type: 'application/pdf' });
+        const parsed = await parseUploadedFile(file);
+        const sample = parsed.paragraphs.slice(0, 18).map((p) => p.text).join(' ');
+        const detectedLang = detectLanguageHeuristic(sample);
+        const now = Date.now();
+        const pdfDoc: ReaderDocument = {
+          id: `ext-pdf-${encodeURIComponent(tab.url).slice(0, 64)}`,
+          title: parsed.title || tab.title || 'PDF',
+          author: parsed.author,
+          format: 'pdf',
+          fileName: tab.url,
+          sourceLanguage: detectedLang,
+          targetLanguageOverride: null,
+          paragraphs: parsed.paragraphs,
+          chapters: parsed.chapters,
+          wordCount: countWords(parsed.paragraphs),
+          lastParagraphIndex: 0,
+          progressPercent: 0,
+          contextProfile: buildLocalContextProfile(parsed.title, parsed.paragraphs, detectedLang),
+          createdAt: now,
+          updatedAt: now,
+        };
+        setPageDoc(pdfDoc);
+        void ensureAiContextForPage(pdfDoc, forceAiReindex);
+      } catch {
+        setPageDoc(makeEmptyPageDoc(tab.title || 'PDF', tab.url));
+        setStatusError(
+          tab.url.startsWith('file://')
+            ? 'Para ler PDFs locais automaticamente, ative “Permitir acesso a URLs de arquivo” em chrome://extensions → BalanceReader → Detalhes.'
+            : 'Não foi possível extrair o PDF direto desta aba. Use “Abrir este PDF no BalanceReader” abaixo.',
+        );
+      } finally {
+        setLoadingPage(false);
       }
       return;
     }
@@ -117,7 +254,7 @@ function SidePanelInner() {
         const sample = paragraphs.slice(0, 15).map((p) => p.text).join(' ');
         const detectedLang = detectLanguageHeuristic(sample);
         const now = Date.now();
-        setPageDoc({
+        const webDoc: ReaderDocument = {
           id: `ext-${encodeURIComponent(extracted.url).slice(0, 64)}`,
           title: extracted.title,
           format: 'paste',
@@ -132,12 +269,14 @@ function SidePanelInner() {
           contextProfile: buildLocalContextProfile(extracted.title, paragraphs, detectedLang),
           createdAt: now,
           updatedAt: now,
-        });
+        };
+        setPageDoc(webDoc);
+        void ensureAiContextForPage(webDoc, forceAiReindex);
       }
     } finally {
       setLoadingPage(false);
     }
-  }, []);
+  }, [ensureAiContextForPage]);
 
   const applyPendingAction = useCallback(async () => {
     const pending = await consumePendingAction(boundTabIdRef.current);
@@ -176,8 +315,12 @@ function SidePanelInner() {
   }, []);
 
   useEffect(() => {
+    // Wait until AppContext hydrates settings/API token from IndexedDB before reading & indexing
+    if (isAppLoading || initializedRef.current) return;
+    initializedRef.current = true;
+
     void (async () => {
-      await syncCurrentTab();
+      await syncCurrentTab(false);
       await applyPendingAction();
     })();
 
@@ -194,7 +337,6 @@ function SidePanelInner() {
         return;
       }
       if (msg?.type === 'PAGE_SELECTION' && msg.payload) {
-        // Strictly ignore selections coming from any tab other than the bound tab
         if (boundTabIdRef.current && sender?.tab?.id && sender.tab.id !== boundTabIdRef.current) {
           return;
         }
@@ -220,19 +362,32 @@ function SidePanelInner() {
 
     const handleTabUpdated = (tabId: number, info: { status?: string }) => {
       if (info.status === 'complete' && boundTabIdRef.current && tabId === boundTabIdRef.current) {
-        void syncCurrentTab();
+        void syncCurrentTab(false);
+      }
+    };
+
+    const handleStorageChanged = (
+      changes: Record<string, { newValue?: unknown }>,
+      areaName: string,
+    ) => {
+      if (areaName !== 'session') return;
+      const key = boundTabIdRef.current ? `pendingAction_${boundTabIdRef.current}` : 'pendingAction';
+      if (changes[key]?.newValue || changes.pendingAction?.newValue) {
+        void applyPendingAction();
       }
     };
 
     // NOTE: No tabs.onActivated listener — side panel stays strictly bound to its own tab!
     chromeApi?.runtime?.onMessage?.addListener(handleRuntimeMsg);
     chromeApi?.tabs?.onUpdated?.addListener(handleTabUpdated);
+    chromeApi?.storage?.onChanged?.addListener(handleStorageChanged);
 
     return () => {
       chromeApi?.runtime?.onMessage?.removeListener(handleRuntimeMsg);
       chromeApi?.tabs?.onUpdated?.removeListener(handleTabUpdated);
+      chromeApi?.storage?.onChanged?.removeListener(handleStorageChanged);
     };
-  }, [syncCurrentTab, applyPendingAction]);
+  }, [isAppLoading, syncCurrentTab, applyPendingAction]);
 
   const handleCaptureScreenForAi = async () => {
     setCapturing(true);
@@ -298,12 +453,29 @@ function SidePanelInner() {
         <div className="ext-pdf-banner">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <FileText size={18} style={{ color: 'var(--accent)', flexShrink: 0 }} />
-            <div style={{ minWidth: 0 }}>
+            <div style={{ minWidth: 0, flex: 1 }}>
               <strong style={{ fontSize: '0.86rem' }}>PDF aberto nesta aba</strong>
               <div className="field-hint">
-                Abra direto no BalanceReader com Texto Fluido, PDF Original, Recorte de figura e Chat IA — sem baixar.
+                {loadingPage
+                  ? 'Lendo texto do PDF...'
+                  : analyzingAi
+                    ? `${pageDoc.wordCount.toLocaleString('pt-BR')} palavras · IA analisando contexto...`
+                    : pageDoc.wordCount > 0
+                      ? `${pageDoc.wordCount.toLocaleString('pt-BR')} palavras prontas (${pageDoc.contextProfile?.generatedBy === 'ai' ? 'Contexto IA' : 'Perfil local'})`
+                      : 'Abra direto no BalanceReader com Texto Fluido, Recorte e Chat IA.'}
               </div>
             </div>
+            {pageDoc.wordCount > 0 && hasUsableCloudAi(settings.aiConfig) && (
+              <button
+                type="button"
+                className="btn-icon"
+                title="Analisar contexto do PDF com IA"
+                disabled={analyzingAi}
+                onClick={() => void ensureAiContextForPage(pageDoc, true)}
+              >
+                {analyzingAi ? <Loader2 size={14} className="spin" /> : <Sparkles size={14} />}
+              </button>
+            )}
           </div>
           <button
             type="button"
@@ -311,13 +483,8 @@ function SidePanelInner() {
             style={{ width: '100%' }}
             onClick={() => void openPdfInReaderTab(activeTab.url!)}
           >
-            <FileText size={14} /> Abrir este PDF no BalanceReader
+            <FileText size={14} /> Abrir no Leitor Completo
           </button>
-          {activeTab.url.startsWith('file://') && (
-            <div className="field-hint" style={{ fontSize: '0.72rem' }}>
-              Para PDFs locais (file://), ative “Permitir acesso a URLs de arquivo” em chrome://extensions.
-            </div>
-          )}
         </div>
       ) : (
         <div className="ext-page-card">
@@ -328,16 +495,29 @@ function SidePanelInner() {
                 ? 'Página interna do navegador — abra um artigo ou PDF.'
                 : loadingPage
                   ? 'Lendo texto da página...'
-                  : `${pageDoc.wordCount.toLocaleString('pt-BR')} palavras prontas no contexto`}
+                  : analyzingAi
+                    ? `${pageDoc.wordCount.toLocaleString('pt-BR')} palavras · IA analisando contexto...`
+                    : `${pageDoc.wordCount.toLocaleString('pt-BR')} palavras (${pageDoc.contextProfile?.generatedBy === 'ai' ? 'Contexto IA pronto' : 'Perfil local'})`}
             </div>
           </div>
           <div style={{ display: 'flex', gap: 4 }}>
+            {pageDoc.wordCount > 0 && hasUsableCloudAi(settings.aiConfig) && (
+              <button
+                type="button"
+                className="btn-icon"
+                title="Analisar contexto desta página com IA"
+                disabled={analyzingAi || isRestrictedUrl}
+                onClick={() => void ensureAiContextForPage(pageDoc, true)}
+              >
+                {analyzingAi ? <Loader2 size={14} className="spin" /> : <Sparkles size={14} />}
+              </button>
+            )}
             <button
               type="button"
               className="btn-icon"
               title="Recarregar texto da aba"
               disabled={loadingPage || isRestrictedUrl}
-              onClick={() => void syncCurrentTab()}
+              onClick={() => void syncCurrentTab(false)}
             >
               <RefreshCw size={15} className={loadingPage ? 'spin' : ''} />
             </button>

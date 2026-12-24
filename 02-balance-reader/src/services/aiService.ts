@@ -668,6 +668,16 @@ export async function askDocumentChat(params: {
   settings: AppSettings;
 }): Promise<{ answer: string; citations: ChatCitation[]; origin: 'ai' | 'local' }> {
   const { doc, question, history, currentParagraphIndex, settings } = params;
+
+  if (doc.paragraphs.length === 0) {
+    return {
+      answer:
+        'Ainda não há texto carregado desta aba. Clique no ícone de recarregar (↻) no topo do painel ou, se for um PDF local (file://), ative “Permitir acesso a URLs de arquivo” em chrome://extensions → BalanceReader → Detalhes.',
+      citations: [],
+      origin: 'local',
+    };
+  }
+
   const relevant = retrieveRelevantPassages(doc, question, currentParagraphIndex, 6);
   const citations: ChatCitation[] = relevant.slice(0, 4).map((r) => ({
     paragraphIndex: r.paragraphIndex,
@@ -697,10 +707,18 @@ export async function askDocumentChat(params: {
   ).name;
 
   const currentPara = doc.paragraphs[currentParagraphIndex]?.text ?? '';
-  const passageBlock = relevant
+  let passageBlock = relevant
     .slice(0, 4)
     .map((r) => `[§${r.paragraphIndex + 1}] ${r.excerpt.slice(0, 220)}`)
     .join('\n\n');
+
+  if (!passageBlock.trim() && doc.paragraphs.length > 0) {
+    passageBlock = doc.paragraphs
+      .slice(0, 6)
+      .map((p) => `[§${p.index + 1}] ${p.text.slice(0, 380)}`)
+      .join('\n\n')
+      .slice(0, 2400);
+  }
 
   const entitiesBlock = doc.contextProfile?.charactersOrEntities?.length
     ? doc.contextProfile.charactersOrEntities

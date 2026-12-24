@@ -53,16 +53,17 @@
   document.addEventListener('dblclick', handleSelectionEvent, { passive: true });
 
   function extractMainContent() {
-    const root =
+    const candidate =
       document.querySelector('article') ||
       document.querySelector('main') ||
-      document.querySelector('[role="main"]') ||
-      document.body;
+      document.querySelector('[role="main"]');
+    const candidateLen = (candidate?.innerText || '').trim().length;
+    const root = candidate && candidateLen >= 200 ? candidate : document.body;
 
     const paragraphs = [];
     const seen = new Set();
 
-    const blocks = root.querySelectorAll('h1, h2, h3, h4, p, blockquote, li');
+    const blocks = root.querySelectorAll('h1, h2, h3, h4, p, blockquote, li, pre, td, dd');
     for (const el of blocks) {
       if (el.closest('nav, header, footer, script, style, aside, noscript')) continue;
       const text = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
@@ -74,7 +75,25 @@
         text: text.slice(0, 1400),
         isHeading: /^h[1-4]$/i.test(el.tagName),
       });
-      if (paragraphs.length >= 160) break;
+      if (paragraphs.length >= 180) break;
+    }
+
+    // Fallback for SPAs, React/Notion/GitHub apps or non-semantic HTML pages
+    const totalChars = paragraphs.reduce((acc, p) => acc + p.text.length, 0);
+    if (paragraphs.length < 3 || totalChars < 200) {
+      const rawText = (root?.innerText || document.body?.innerText || '').trim();
+      const lines = rawText.split(/\n+/);
+      for (const line of lines) {
+        const clean = line.replace(/\s+/g, ' ').trim();
+        if (clean.length < 12) continue;
+        if (seen.has(clean)) continue;
+        seen.add(clean);
+        paragraphs.push({
+          text: clean.slice(0, 1400),
+          isHeading: clean.length <= 70 && !/[.!?,;:]$/.test(clean),
+        });
+        if (paragraphs.length >= 180) break;
+      }
     }
 
     const images = [];
